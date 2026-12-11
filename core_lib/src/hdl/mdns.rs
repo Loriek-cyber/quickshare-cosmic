@@ -109,9 +109,17 @@ impl MDnsServer {
                     debug!("{INNER_NAME}: visibility changed: {visibility:?}");
 
                     if visibility == Visibility::Invisible {
-                        let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-                        let _ = receiver.recv();
+                        if let Ok(receiver) = self.daemon.unregister(self.service_info.get_fullname()) {
+                            let _ = receiver.recv_timeout(Duration::from_secs(2));
+                        }
                     } else {
+                        // Unregister the previous record first (sends mDNS TTL=0 goodbye)
+                        // so Android's NsdManager invalidates its cached TXT record and
+                        // immediately re-discovers the updated Visible/SelfShare record
+                        // over WIFI_LAN instead of falling back to BLE.
+                        if let Ok(receiver) = self.daemon.unregister(self.service_info.get_fullname()) {
+                            let _ = receiver.recv_timeout(Duration::from_millis(500));
+                        }
                         if let Ok(new_si) = Self::build_service(
                             self.endpoint_id,
                             self.service_port,
@@ -121,6 +129,7 @@ impl MDnsServer {
                             self.service_info = new_si;
                         }
                         self.daemon.register(self.service_info.clone())?;
+                        let _ = self.daemon.register_resend(self.service_info.get_fullname());
                         if visibility == Visibility::Temporarily {
                             interval.reset();
                         }

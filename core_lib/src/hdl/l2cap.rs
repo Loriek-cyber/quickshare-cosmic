@@ -262,7 +262,9 @@ async fn serve_weave_messages(
         local_eid,
     ));
 
-    stream.write_all(&build_intro_frame()).await?;
+    // In Nearby Connections BLE V2 (MultiplexBleSocketImpl), only the client
+    // sends SOCKET_CTRL_INTRODUCTION; sending one from the server causes
+    // Android to log "received an unexpected intro packet as a client socket".
 
     let mut out_buf: Vec<u8> = Vec::new();
     let mut rbuf = [0u8; 2048];

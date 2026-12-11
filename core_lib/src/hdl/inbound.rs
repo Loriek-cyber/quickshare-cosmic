@@ -2518,7 +2518,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             return Ok(());
         }
 
-        let _ = tcp.set_nodelay(true);
+        crate::hdl::outbound::configure_tcp_socket(&tcp);
         // Drain the BLE channel completely, then close & swap.
         let drained = self.drain_prior_channel().await?;
         self.close_prior_channel().await;
@@ -3059,7 +3059,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             return Ok(());
         }
 
-        let _ = tcp.set_nodelay(true);
+        crate::hdl::outbound::configure_tcp_socket(&tcp);
         // Drain the BLE channel completely, then close & swap.
         let drained = self.drain_prior_channel().await?;
         self.close_prior_channel().await;

@@ -310,7 +310,7 @@ impl TcpServer {
                 })??
             }
         };
-        let _ = socket.set_nodelay(true);
+        crate::hdl::configure_tcp_socket(&socket);
 
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         let socket = crate::hdl::MigratableStream::Tcp(socket);

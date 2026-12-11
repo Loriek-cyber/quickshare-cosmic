@@ -85,6 +85,46 @@ pub(crate) fn tcp_unsent_bytes(_tcp: &TcpStream) -> Option<usize> {
     None
 }
 
+/// Configure TCP socket options matching Google Nearby Connections
+/// (`TCP_NODELAY`, `SO_KEEPALIVE`, and 512 KiB send/receive buffers).
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_tcp_socket(tcp: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let _ = tcp.set_nodelay(true);
+    let fd = tcp.as_raw_fd();
+    let one: libc::c_int = 1;
+    let buf_size: libc::c_int = 512 * 1024;
+    // SAFETY: Valid fd for the lifetime of `tcp`, passing properly initialized
+    // `c_int` values of matching size.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&buf_size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&buf_size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn configure_tcp_socket(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+}
+
 /// Set SO_LINGER(on=1, linger=0) so dropping a failed TCP socket sends RST and
 /// drops any unsent kernel send-buffer bytes immediately instead of retrying
 /// over a broken Wi-Fi link.
@@ -1864,7 +1904,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     ) -> Result<bool, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_socket(&tcp);
         // Introduce ourselves on the new channel (plaintext), then read the ack
         // ONLY when the peer advertised `supports_client_introduction_ack = true`
         // (reading unconditionally would stall 3s or swallow the first encrypted
@@ -2136,7 +2176,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             return Ok(false);
         }
 
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_socket(&tcp);
         // Drain the BLE channel, then swap the socket to the hosted TCP link.
         let drained = match self.drain_prior_channel().await {
             Ok(frames) => frames,
