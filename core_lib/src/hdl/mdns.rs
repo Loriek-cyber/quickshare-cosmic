@@ -9,7 +9,10 @@ use tokio::time::{interval_at, Instant};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-use crate::utils::{gen_mdns_endpoint_info, gen_mdns_name, DeviceType};
+use crate::google::certs::GLOBAL_CERT_MANAGER;
+use crate::utils::{
+    gen_mdns_endpoint_info, gen_mdns_name, gen_self_share_mdns_endpoint_info, DeviceType,
+};
 
 const INNER_NAME: &str = "MDnsServer";
 const TICK_INTERVAL: Duration = Duration::from_secs(60);
@@ -20,6 +23,8 @@ pub enum Visibility {
     Visible = 0,
     Invisible = 1,
     Temporarily = 2,
+    /// Only visible to personal devices linked via Google / paired certificates.
+    SelfShare = 3,
 }
 
 #[allow(dead_code)]
@@ -29,13 +34,16 @@ impl Visibility {
             0 => Visibility::Visible,
             1 => Visibility::Invisible,
             2 => Visibility::Temporarily,
-            _ => unreachable!(),
+            3 => Visibility::SelfShare,
+            _ => Visibility::Visible,
         }
     }
 }
 
 pub struct MDnsServer {
     daemon: ServiceDaemon,
+    endpoint_id: [u8; 4],
+    service_port: u16,
     service_info: ServiceInfo,
     ble_receiver: Receiver<()>,
     visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
@@ -50,10 +58,14 @@ impl MDnsServer {
         visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
         visibility_receiver: watch::Receiver<Visibility>,
     ) -> Result<Self, anyhow::Error> {
-        let service_info = Self::build_service(endpoint_id, service_port, DeviceType::Laptop)?;
+        let initial_vis = *visibility_receiver.borrow();
+        let service_info =
+            Self::build_service(endpoint_id, service_port, DeviceType::Laptop, initial_vis)?;
 
         Ok(Self {
             daemon: ServiceDaemon::new()?,
+            endpoint_id,
+            service_port,
             service_info,
             ble_receiver,
             visibility_sender,
@@ -68,6 +80,10 @@ impl MDnsServer {
         let mut visibility = *self.visibility_receiver.borrow();
         let mut interval = interval_at(Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
 
+        if visibility != Visibility::Invisible {
+            self.daemon.register(self.service_info.clone())?;
+        }
+
         loop {
             tokio::select! {
                 _ = ctk.cancelled() => {
@@ -79,41 +95,40 @@ impl MDnsServer {
                         Ok(_) => continue,
                         Err(err) => return Err(err.into()),
                     }
-                },
+                }
                 _ = self.visibility_receiver.changed() => {
                     visibility = *self.visibility_receiver.borrow_and_update();
-
                     debug!("{INNER_NAME}: visibility changed: {visibility:?}");
-                    if visibility == Visibility::Visible {
-                        self.daemon.register(self.service_info.clone())?;
-                    } else if visibility == Visibility::Invisible {
+
+                    if visibility == Visibility::Invisible {
                         let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
                         let _ = receiver.recv();
-                    } else if visibility == Visibility::Temporarily {
+                    } else {
+                        if let Ok(new_si) = Self::build_service(
+                            self.endpoint_id,
+                            self.service_port,
+                            DeviceType::Laptop,
+                            visibility,
+                        ) {
+                            self.service_info = new_si;
+                        }
                         self.daemon.register(self.service_info.clone())?;
-                        interval.reset();
+                        if visibility == Visibility::Temporarily {
+                            interval.reset();
+                        }
                     }
                 }
                 _ = ble_receiver.recv() => {
                     if visibility == Visibility::Invisible {
                         continue;
                     }
-
-                    debug!("{INNER_NAME}: ble_receiver: got event");
-                    if visibility == Visibility::Visible || visibility == Visibility::Temporarily {
-                        // Android can sometime not see the mDNS service if the service
-                        // was running BEFORE Android started the Discovery phase for QuickShare.
-                        // So resend a broadcast if there's a android device sending.
-                        self.daemon.register_resend(self.service_info.get_fullname())?;
-                    } else {
-                        self.daemon.register(self.service_info.clone())?;
-                    }
-                },
+                    debug!("{INNER_NAME}: ble_receiver got event, resending mDNS announcement");
+                    let _ = self.daemon.register_resend(self.service_info.get_fullname());
+                }
                 _ = interval.tick() => {
                     if visibility != Visibility::Temporarily {
                         continue;
                     }
-
                     let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
                     let _ = receiver.recv();
                     let _ = self.visibility_sender.lock().unwrap().send(Visibility::Invisible);
@@ -121,7 +136,6 @@ impl MDnsServer {
             }
         }
 
-        // Unregister the mDNS service - we're shutting down
         let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
         if let Ok(event) = receiver.recv() {
             info!("MDnsServer: service unregistered: {:?}", &event);
@@ -134,11 +148,22 @@ impl MDnsServer {
         endpoint_id: [u8; 4],
         service_port: u16,
         device_type: DeviceType,
+        visibility: Visibility,
     ) -> Result<ServiceInfo, anyhow::Error> {
         let name = gen_mdns_name(endpoint_id);
-        let hostname = sys_metrics::host::get_hostname()?;
-        info!("Broadcasting with: {hostname}");
-        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &hostname);
+        let device_name = crate::get_device_name();
+        let hostname = sys_metrics::host::get_hostname().unwrap_or_else(|_| device_name.clone());
+        let endpoint_info = if visibility == Visibility::SelfShare {
+            if let Some(enc_id) = GLOBAL_CERT_MANAGER.next_self_share_advertisement_identity() {
+                info!("MDnsServer: broadcasting SelfShare (encrypted personal device) record");
+                gen_self_share_mdns_endpoint_info(device_type as u8, &enc_id)
+            } else {
+                gen_mdns_endpoint_info(device_type as u8, &device_name)
+            }
+        } else {
+            info!("MDnsServer: broadcasting visible record as {device_name}");
+            gen_mdns_endpoint_info(device_type as u8, &device_name)
+        };
 
         let properties = [("n", endpoint_info)];
         let si = ServiceInfo::new(

@@ -7,7 +7,8 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-use crate::utils::{is_not_self_ip, parse_mdns_endpoint_info};
+use crate::google::certs::GLOBAL_CERT_MANAGER;
+use crate::utils::{is_not_self_ip, parse_mdns_endpoint_info_full};
 use crate::DeviceType;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
@@ -20,6 +21,16 @@ pub struct EndpointInfo {
     pub port: Option<String>,
     pub rtype: Option<DeviceType>,
     pub present: Option<bool>,
+    /// Present for endpoints discovered over Bluetooth (BLE L2CAP / Classic RFCOMM).
+    #[serde(default)]
+    pub ble_addr: Option<String>,
+    #[serde(default)]
+    pub ble_psm: Option<u16>,
+    /// True if resolved via a Google / personal-device certificate.
+    #[serde(default)]
+    pub is_personal: Option<bool>,
+    #[serde(default)]
+    pub account_name: Option<String>,
 }
 
 pub struct MDnsDiscovery {
@@ -30,7 +41,6 @@ pub struct MDnsDiscovery {
 impl MDnsDiscovery {
     pub fn new(sender: broadcast::Sender<EndpointInfo>) -> Result<Self, anyhow::Error> {
         let daemon = ServiceDaemon::new()?;
-
         Ok(Self { daemon, sender })
     }
 
@@ -39,8 +49,6 @@ impl MDnsDiscovery {
 
         let service_type = "_FC9F5ED42C8A._tcp.local.";
         let receiver = self.daemon.browse(service_type)?;
-
-        // Map with fullname as key and EndpointInfo as value
         let mut cache: HashMap<String, EndpointInfo> = HashMap::new();
 
         loop {
@@ -55,45 +63,64 @@ impl MDnsDiscovery {
                             match event {
                                 ServiceEvent::ServiceResolved(info) => {
                                     let port = info.get_port();
-
                                     let ip_hash = info.get_addresses_v4();
-                                    if ip_hash.is_empty() {
+                                    let Some(ip) = ip_hash.iter().next() else {
                                         continue;
-                                    }
-
-                                    let ip = match ip_hash.iter().next() {
-                                        Some(i) => i,
-                                        None => continue,
                                     };
-
-                                    // Check that the IP is not a "self IP"
                                     if !is_not_self_ip(ip) {
                                         continue;
                                     }
-
-                                    // Decode the "n" text properties
-                                    let n = match info.get_property("n") {
-                                        Some(_n) => _n,
-                                        None => continue,
+                                    let Some(n) = info.get_property("n") else {
+                                        continue;
+                                    };
+                                    let Ok(parsed) = parse_mdns_endpoint_info_full(n.val_str()) else {
+                                        continue;
                                     };
 
-                                    // Parse the endpoint info
-                                    let (dt, dn) = match parse_mdns_endpoint_info(n.val_str()) {
-                                        Ok(r) => r,
-                                        Err(_) => continue
+                                    let mut dn = parsed.name;
+                                    let mut is_personal = false;
+                                    let mut account_name = None;
+
+                                    if let Some(resolved) = GLOBAL_CERT_MANAGER
+                                        .resolve_encrypted_advertisement(
+                                            &parsed.salt,
+                                            &parsed.encrypted_metadata_key,
+                                        )
+                                    {
+                                        info!(
+                                            "MDnsDiscovery: resolved personal device {:?} via certificate",
+                                            resolved.device_name
+                                        );
+                                        dn = Some(resolved.device_name);
+                                        is_personal = true;
+                                        account_name = resolved.account_name;
+                                    }
+
+                                    let Some(dn) = dn else {
+                                        continue;
                                     };
 
                                     let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    if TcpStream::connect(&ip_port).await.is_ok() {
+                                    if tokio::time::timeout(
+                                        std::time::Duration::from_secs(3),
+                                        TcpStream::connect(&ip_port),
+                                    )
+                                    .await
+                                    .is_ok_and(|r| r.is_ok())
+                                    {
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
                                             id: ip_port,
                                             name: Some(dn),
                                             ip: Some(ip.to_string()),
                                             port: Some(port.to_string()),
-                                            rtype: Some(dt),
+                                            rtype: Some(parsed.device_type),
                                             present: Some(true),
+                                            ble_addr: None,
+                                            ble_psm: None,
+                                            is_personal: Some(is_personal),
+                                            account_name,
                                         };
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
                                         cache.insert(fullname.clone(), ei.clone());
@@ -101,10 +128,7 @@ impl MDnsDiscovery {
                                     }
                                 }
                                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                                    trace!("ServiceRemoved: checking if should remove {}", fullname);
-                                    // Only remove if it has not been seen in the last cleanup_threshold
                                     let should_remove = cache.get(&fullname).map(|ei| ei.id.clone());
-
                                     if let Some(id) = should_remove {
                                         info!("ServiceRemoved: Remove a previous service: {}", fullname);
                                         cache.remove(&fullname);
@@ -114,10 +138,9 @@ impl MDnsDiscovery {
                                         });
                                     }
                                 }
-                                ServiceEvent::SearchStarted(_) | ServiceEvent::SearchStopped(_) => {}
                                 _ => {}
                             }
-                        },
+                        }
                         Err(err) => error!("MDnsDiscovery: error: {}", err),
                     }
                 }

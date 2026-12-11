@@ -9,7 +9,18 @@ import { gt } from 'semver';
 function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 	const ndisplayed = new Array<DisplayedItem>();
 
+	// Prefer Wi-Fi LAN over BLE when the same device name appears on both transports
+	const wifiNames = new Set(
+		vm.endpointsInfo
+			.filter((el) => el.ip && el.port && el.name)
+			.map((el) => el.name!.toLowerCase())
+	);
+
 	vm.endpointsInfo.forEach((el) => {
+		const isBle = !el.ip || !el.port || el.id.startsWith('ble://') || Boolean(el.ble_addr);
+		if (isBle && el.name && wifiNames.has(el.name.toLowerCase())) {
+			return;
+		}
 		const idx = ndisplayed.findIndex((nel) => el.id == nel.id);
 		if (idx !== -1) return;
 
@@ -18,7 +29,10 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 			name: el.name ?? 'Unknown',
 			deviceType: el.rtype ?? 'Unknown',
 			endpoint: true,
-		})
+			isBle,
+			isPersonal: Boolean(el.is_personal),
+			accountName: el.account_name ?? undefined,
+		});
 	});
 
 	vm.requests.filter((el) => stateToDisplay.includes(el.state ?? 'Initial')).forEach((el) => {
@@ -28,6 +42,8 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 			name: el.meta?.source?.name ?? 'Unknown',
 			deviceType: el.meta?.source?.device_type ?? 'Unknown',
 			endpoint: false,
+			isBle: el.id.startsWith('ble'),
+			isPersonal: Boolean(el.meta?.is_personal),
 
 			state: el.state ?? undefined,
 			pin_code: el.meta?.pin_code ?? undefined,
@@ -134,13 +150,17 @@ async function sendInfo(vm: TauriVM, eid: string) {
 	if (vm.outboundPayload === undefined) return;
 
 	const ei = vm.endpointsInfo.find((el) => el.id === eid);
-	if (!ei || !ei.ip || !ei.port) return;
+	if (!ei) return;
+
+	const isBle = !ei.ip || !ei.port || ei.id.startsWith('ble://');
+	if (!isBle && (!ei.ip || !ei.port)) return;
 
 	const msg: SendInfo = {
 		id: ei.id,
 		name: ei.name ?? 'Unknown',
-		addr: ei.ip + ":" + ei.port,
+		addr: isBle ? (ei.ble_addr ?? ei.id) : (ei.ip + ":" + ei.port),
 		ob: vm.outboundPayload,
+		ble: isBle,
 	};
 
 	await vm.invoke('send_payload', { message: msg });

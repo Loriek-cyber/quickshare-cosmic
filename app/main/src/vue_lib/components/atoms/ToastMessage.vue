@@ -20,10 +20,12 @@ defineProps({
 
 <template>
 	<div
-		class="w-full p-4 rounded-xl shadow-md"
-		:class="{'bg-red-100': type === ToastType.Error, 'bg-green-100': type === ToastType.Success, 'bg-blue-100': type === ToastType.Info}">
-		<span class="text-sm text-gray-800">
-			{{ message }}
-		</span>
+		class="w-full px-4 py-2.5 rounded-xl shadow-xl border text-xs font-medium backdrop-blur-md"
+		:style="{
+			backgroundColor: 'var(--c-card-bg)',
+			borderColor: type === ToastType.Error ? 'var(--c-error)' : type === ToastType.Success ? 'var(--c-success)' : 'var(--c-border)',
+			color: type === ToastType.Error ? 'var(--c-error)' : type === ToastType.Success ? 'var(--c-success)' : 'var(--c-fg)'
+		}">
+		<span>{{ message }}</span>
 	</div>
 </template>

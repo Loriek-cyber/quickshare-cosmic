@@ -28,6 +28,7 @@ use crate::store::{
 };
 
 mod cmds;
+mod localsend;
 mod logger;
 mod notification;
 mod store;
@@ -69,6 +70,19 @@ async fn main() -> Result<(), anyhow::Error> {
             cmds::get_hostname,
             cmds::send_payload,
             cmds::send_to_rs,
+            cmds::list_themes,
+            cmds::get_themes_dir,
+            cmds::copy_received_files,
+            cmds::read_clipboard_for_send,
+            cmds::bluetooth_status,
+            cmds::google_get_status,
+            cmds::google_start_oauth,
+            cmds::google_connect_token,
+            cmds::google_sync_devices,
+            cmds::google_sign_out,
+            cmds::google_export_cert_bundle,
+            cmds::google_import_cert_bundle,
+            cmds::google_remove_personal_device,
         ])
         .setup(|app| {
             // Setting up logging inside file for the app
@@ -83,7 +97,7 @@ async fn main() -> Result<(), anyhow::Error> {
             let name = MenuItemBuilder::new("RQuickShare")
                 .enabled(false)
                 .build(app)?;
-            let show = MenuItemBuilder::with_id("show", "Show").build(app)?;
+            let show = MenuItemBuilder::with_id("show", "Mostra / Nascondi").build(app)?;
             let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
             let menu = MenuBuilder::new(app)
                 .item(&name)
@@ -99,10 +113,21 @@ async fn main() -> Result<(), anyhow::Error> {
             let tray = TrayIconBuilder::new()
                 .icon(icon)
                 .menu(&menu)
+                .show_menu_on_left_click(true)
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Right | tauri::tray::MouseButton::Middle,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_main_window(tray.app_handle());
+                    }
+                })
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => {
-                        trace!("tray_show");
-                        open_main_window(app);
+                        trace!("tray_show_toggle");
+                        toggle_main_window(app);
                     }
                     "quit" => {
                         trace!("tray_quit");
@@ -143,6 +168,7 @@ async fn main() -> Result<(), anyhow::Error> {
             });
 
             spawn_receiver_tasks(app.app_handle());
+            localsend::spawn_localsend_server(app.app_handle().clone());
             Ok(())
         })
         .on_window_event(handle_window_event)
@@ -312,6 +338,20 @@ fn open_main_window(app_handle: &AppHandle) {
     }
 
     warn!("open_main_window: no main window found");
+}
+
+fn toggle_main_window(app_handle: &AppHandle) {
+    if let Some(webview_window) = app_handle.get_webview_window("main") {
+        if webview_window.is_visible().unwrap_or(false) {
+            let _ = webview_window.hide();
+        } else {
+            let _ = webview_window.show();
+            let _ = webview_window.set_focus();
+        }
+        return;
+    }
+
+    warn!("toggle_main_window: no main window found");
 }
 
 fn kill_app(app_handle: &AppHandle) {

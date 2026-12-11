@@ -32,4 +32,9 @@ pub struct TransferMetadata {
 
     pub total_bytes: u64,
     pub ack_bytes: u64,
+
+    /// True when the remote peer was cryptographically verified as a personal
+    /// device (Google account / paired certificate) during `PairedKeyEncryption`.
+    #[serde(default)]
+    pub is_personal: Option<bool>,
 }

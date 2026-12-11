@@ -1,0 +1,111 @@
+// Derived from google/nearby sharing/proto/{timestamp,field_mask,rpc_resources,
+// device_rpc,certificate_rpc,contact_rpc,encrypted_metadata}.proto (Apache-2.0)
+
+syntax = "proto3";
+
+package nearby.sharing.proto;
+
+message Timestamp {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+
+message FieldMask {
+  repeated string paths = 1;
+}
+
+message EncryptedMetadata {
+  string device_name = 1;
+  string full_name = 2;
+  string icon_url = 3;
+  bytes bluetooth_mac_address = 4;
+  string obfuscated_gaia_id = 5;
+  string account_name = 6;
+  string model_name = 7;
+  int32 vendor_id = 8;
+  string icon_token = 9;
+}
+
+message PublicCertificate {
+  bytes secret_id = 1;
+  bytes secret_key = 2;
+  bytes public_key = 3;
+  Timestamp start_time = 4;
+  Timestamp end_time = 5;
+  bool for_selected_contacts = 6;
+  bytes metadata_encryption_key = 7;
+  bytes encrypted_metadata_bytes = 8;
+  bytes metadata_encryption_key_tag = 9;
+  bool for_self_share = 10;
+  string binding_id = 12;
+}
+
+message Contact {
+  message Identifier {
+    oneof identifier {
+      string obfuscated_gaia = 1;
+      string phone_number = 2;
+      string account_name = 3;
+    }
+  }
+
+  Identifier identifier = 1;
+  bool is_selected = 2;
+  bool is_self = 3;
+}
+
+message ContactRecord {
+  enum Type {
+    UNKNOWN = 0;
+    GOOGLE_CONTACT = 1;
+    DEVICE_CONTACT = 2;
+  }
+
+  string id = 1;
+  string person_name = 2;
+  string image_url = 3;
+  repeated Contact.Identifier identifiers = 4;
+  Type type = 5;
+  bool is_reachable = 6;
+}
+
+message Device {
+  string name = 1;
+  string display_name = 2;
+  repeated Contact contacts = 3;
+  repeated PublicCertificate public_certificates = 4;
+}
+
+message UpdateDeviceRequest {
+  Device device = 1;
+  FieldMask update_mask = 2;
+}
+
+message UpdateDeviceResponse {
+  Device device = 1;
+  string person_name = 2;
+  string image_url = 3;
+  string image_token = 4;
+}
+
+message ListPublicCertificatesRequest {
+  string parent = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+  repeated bytes secret_ids = 4;
+}
+
+message ListPublicCertificatesResponse {
+  string next_page_token = 1;
+  repeated PublicCertificate public_certificates = 2;
+}
+
+message ListContactPeopleRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListContactPeopleResponse {
+  repeated ContactRecord contact_records = 1;
+  string next_page_token = 2;
+}

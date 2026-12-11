@@ -1,195 +1,271 @@
-@import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@100;300;400;500;600;700;800;900&display=swap');
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
 @layer utilities {
-    /* Chrome, Safari and Opera */
-    .no-scrollbar::-webkit-scrollbar {
-        display: none;
-    }
-    .no-scrollbar {
-        -ms-overflow-style: none;
-        /* IE and Edge */
-        scrollbar-width: none;
-        /* Firefox */
-    }
+	.no-scrollbar::-webkit-scrollbar {
+		display: none;
+	}
+	.no-scrollbar {
+		-ms-overflow-style: none;
+		scrollbar-width: none;
+	}
+}
+
+:root {
+	--c-window-bg: #06041b;
+	--c-view-bg: #0f0e27;
+	--c-card-bg: #16152f;
+	--c-elevated-bg: #1a1a35;
+	--c-hover-bg: #232245;
+	--c-border: #2d2c3e;
+	--c-fg: #e7e7e7;
+	--c-fg-muted: #a6a5bf;
+	--c-accent: #ffffff;
+	--c-accent-fg: #06041b;
+	--c-success: #5edb8c;
+	--c-warning: #ffa37d;
+	--c-error: #ffa09a;
 }
 
 html,
 body,
 #app {
-    font-family: 'Montserrat', sans-serif;
-	outline: 1px solid transparent;
-	-webkit-backface-visibility: hidden;
-	transform: translateZ(0);
-	will-change: transform;
-	-webkit-perspective: 1000;
+	font-family: "Adwaita Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+	background-color: var(--c-window-bg);
+	color: var(--c-fg);
+	-webkit-font-smoothing: antialiased;
+	margin: 0;
+	padding: 0;
+	overflow: hidden;
 }
 
+svg {
+	fill: currentColor;
+}
+
+::-webkit-scrollbar {
+	width: 6px;
+	height: 6px;
+}
+::-webkit-scrollbar-track {
+	background: transparent;
+}
+::-webkit-scrollbar-thumb {
+	background: var(--c-border);
+	border-radius: 999px;
+}
+
+/* Radar Indicator */
 .status-indicator {
-    position: relative;
-    display: inline-block;
-    width: 48px;
-    height: 48px
+	position: relative;
+	display: inline-block;
+	width: 72px;
+	height: 72px;
 }
 
 .status-indicator .circle {
-    position: absolute;
-    top: 18px;
-    left: 18px;
-    width: 12px;
-    height: 12px;
-    border-radius: 100px
-}
-
-.status-indicator--xl {
-    width: 72px;
-    height: 72px
-}
-
-.status-indicator--xl .circle {
-    position: absolute;
-    top: 27px;
-    left: 27px;
-    width: 18px;
-    height: 18px;
-    border-radius: 100px
+	position: absolute;
+	top: 27px;
+	left: 27px;
+	width: 18px;
+	height: 18px;
+	border-radius: 999px;
 }
 
 .status-indicator .circle.circle--animated {
-    animation-iteration-count: infinite;
-    animation-delay: 1s;
-    animation-fill-mode: backwards;
-    animation-duration: 4s;
-    animation-timing-function: linear
+	animation-iteration-count: infinite;
+	animation-delay: 0.3s;
+	animation-fill-mode: backwards;
+	animation-duration: 3.2s;
+	animation-timing-function: cubic-bezier(0.25, 0.8, 0.25, 1);
 }
 
 .status-indicator .circle-main {
-    z-index: 3;
-    background: #000
+	z-index: 3;
+	background: var(--c-accent);
+	opacity: 0.92;
 }
 
 .status-indicator .circle-main.circle--animated {
-    animation-name: pulsate-main-infinite
+	animation-name: pulsate-main-infinite;
 }
 
 .status-indicator .circle-secondary {
-    z-index: 2;
-    background: rgba(0, 0, 0, .1)
+	z-index: 2;
+	background: var(--c-accent);
+	opacity: 0.14;
 }
 
 .status-indicator .circle-secondary.circle--animated {
-    animation-name: pulsate-secondary-infinite
+	animation-name: pulsate-secondary-infinite;
 }
 
 .status-indicator .circle-tertiary {
-    z-index: 1;
-    background: rgba(0, 0, 0, .6);
-    opacity: 1
+	z-index: 1;
+	background: var(--c-accent);
+	opacity: 0.25;
 }
 
 .status-indicator .circle-tertiary.circle--animated {
-    animation-name: pulsate-tertiary
-}
-
-.status-indicator--infinite .circle.circle--animated {
-    animation-iteration-count: infinite
-}
-
-.status-indicator--success .circle-main {
-	@apply bg-black
-}
-
-.status-indicator--success .circle-secondary {
-	@apply bg-black bg-opacity-10
-}
-
-.status-indicator--success .circle-tertiary {
-	@apply bg-black bg-opacity-40
+	animation-name: pulsate-tertiary;
 }
 
 @keyframes pulsate-tertiary {
-    45% {
-        transform: scale(1, 1)
-    }
-    80% {
-        transform: scale(3, 3);
-        opacity: 0
-    }
-    100% {
-        transform: scale(3, 3);
-        opacity: 0
-    }
+	35% {
+		transform: scale(1, 1);
+		opacity: 0.35;
+	}
+	85%,
+	100% {
+		transform: scale(3.2, 3.2);
+		opacity: 0;
+	}
 }
 
 @keyframes pulsate-main-infinite {
-    20% {
-        transform: scale(1, 1)
-    }
-    45% {
-        transform: scale(1.2, 1.2)
-    }
-    55% {
-        transform: scale(1.2, 1.2)
-    }
-    80% {
-        transform: scale(1, 1)
-    }
+	20%,
+	80% {
+		transform: scale(1, 1);
+	}
+	45%,
+	55% {
+		transform: scale(1.16, 1.16);
+	}
 }
 
 @keyframes pulsate-secondary-infinite {
-    10% {
-        transform: scale(1, 1)
-    }
-    25% {
-        transform: scale(1, 1)
-    }
-    50% {
-        transform: scale(3, 3)
-    }
-    75% {
-        transform: scale(3, 3)
-    }
-    100% {
-        transform: scale(1, 1)
-    }
+	10%,
+	25%,
+	100% {
+		transform: scale(1, 1);
+	}
+	50%,
+	75% {
+		transform: scale(2.6, 2.6);
+	}
+}
+
+/* Theme-driven UI primitives */
+.c-window {
+	background-color: var(--c-window-bg);
+	color: var(--c-fg);
+}
+
+.c-view {
+	background-color: var(--c-view-bg);
+}
+
+.c-card {
+	background-color: var(--c-card-bg);
+	border: 1px solid var(--c-border);
+}
+
+.c-border {
+	border-color: var(--c-border);
+}
+
+.c-muted {
+	color: var(--c-fg-muted);
 }
 
 .btn {
-	@apply h-12 min-h-12 cursor-pointer rounded-xl font-medium px-4 inline-flex justify-center items-center gap-2 hover:bg-gray-500 hover:bg-opacity-10
+	height: 2.25rem;
+	min-height: 2.25rem;
+	cursor: pointer;
+	border-radius: 0.7rem;
+	font-weight: 500;
+	font-size: 0.85rem;
+	padding: 0 0.9rem;
+	display: inline-flex;
+	justify-content: center;
+	align-items: center;
+	gap: 0.4rem;
+	background-color: var(--c-elevated-bg);
+	color: var(--c-fg);
+	border: 1px solid var(--c-border);
+	transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease;
 }
 
-.checkbox {
-    flex-shrink: 0;
-    --chkbg: var(--fallback-bc, oklch(var(--bc) / 1));
-    --chkfg: var(--fallback-b1, oklch(var(--b1) / 1));
-    height: 1.5rem;
-    width: 1.5rem;
-    cursor: pointer;
-    -webkit-appearance: none;
-    -moz-appearance: none;
-    appearance: none;
-    border-radius: var(--rounded-btn, 0.5rem);
-    border-width: 1px;
-    border-color: var(--fallback-bc, oklch(var(--bc) / var(--tw-border-opacity)));
-    --tw-border-opacity: .2;
+.btn:hover {
+	background-color: var(--c-hover-bg);
 }
 
-.checkbox:checked, .checkbox[checked=true], .checkbox[aria-checked=true] {
-    background-repeat: no-repeat;
-    animation: checkmark var(--animation-input, .2s) ease-out;
-    background-color: #bbf7d0;
-    background-image: linear-gradient(-45deg, transparent 65%, #bbf7d0 65.99%), linear-gradient(45deg, transparent 75%, #bbf7d0 75.99%), linear-gradient(-45deg, #bbf7d0 40%, transparent 40.99%), linear-gradient(45deg, #bbf7d0 30%, black 30.99%, black 40%, transparent 40.99%), linear-gradient(-45deg, black 50%, #bbf7d0 50.99%);
+.btn-primary {
+	background-color: var(--c-accent);
+	color: var(--c-accent-fg);
+	border-color: var(--c-accent);
+	font-weight: 600;
 }
 
-.checkbox:checked, .checkbox[checked=true], .checkbox[aria-checked=true] {
-	@apply bg-green-200 border-green-200 text-black;
+.btn-primary:hover {
+	opacity: 0.9;
 }
 
+.btn-ghost {
+	background-color: transparent;
+	border-color: transparent;
+	color: var(--c-fg-muted);
+}
+
+.btn-ghost:hover {
+	background-color: var(--c-elevated-bg);
+	color: var(--c-fg);
+}
+
+.btn-danger {
+	background-color: transparent;
+	color: var(--c-error);
+	border-color: var(--c-border);
+}
+
+.btn-danger:hover {
+	background-color: var(--c-elevated-bg);
+	border-color: var(--c-error);
+}
+
+/* COSMIC Pill Switch */
+.cosmic-switch {
+	position: relative;
+	flex-shrink: 0;
+	width: 40px;
+	height: 22px;
+	border-radius: 999px;
+	appearance: none;
+	-webkit-appearance: none;
+	background-color: var(--c-elevated-bg);
+	border: 1px solid var(--c-border);
+	cursor: pointer;
+	transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.cosmic-switch::after {
+	content: "";
+	position: absolute;
+	top: 2px;
+	left: 2px;
+	width: 16px;
+	height: 16px;
+	border-radius: 999px;
+	background-color: var(--c-fg-muted);
+	transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 160ms ease;
+}
+
+.cosmic-switch:checked {
+	background-color: var(--c-accent);
+	border-color: var(--c-accent);
+}
+
+.cosmic-switch:checked::after {
+	transform: translateX(18px);
+	background-color: var(--c-accent-fg);
+}
+
+/* Circular Progress */
 .circular-progress {
 	--size: 250px;
 	--half-size: calc(var(--size) / 2);
-	--stroke-width: 12px;
+	--stroke-width: 14px;
 	--radius: calc((var(--size) - var(--stroke-width)) / 2);
 	--circumference: calc(var(--radius) * pi * 2);
 	--dash: calc((var(--progress) * var(--circumference)) / 100);
@@ -205,7 +281,7 @@ body,
 }
 
 .circular-progress circle.bg {
-  	stroke: #ddd;
+	stroke: var(--c-border);
 }
 
 .circular-progress circle.fg {
@@ -213,10 +289,10 @@ body,
 	transform-origin: var(--half-size) var(--half-size);
 	stroke-dasharray: var(--dash) calc(var(--circumference) - var(--dash));
 	transition: stroke-dasharray 0.3s linear 0s;
-
-	@apply stroke-black
+	stroke: var(--c-accent);
 }
 
-.error circle.bg, .error circle.fg {
-    @apply !stroke-red-400
+.error circle.bg,
+.error circle.fg {
+	stroke: var(--c-error) !important;
 }

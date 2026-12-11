@@ -17,7 +17,7 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "@martichou/core_lib": "link:../../core_lib",
+    "@martichou/core_lib": "file:../../core_lib",
     "@tauri-apps/api": "^2.0.3",
     "@tauri-apps/plugin-autostart": "^2.0.0",
     "@tauri-apps/plugin-clipboard-manager": "^2.0.0",

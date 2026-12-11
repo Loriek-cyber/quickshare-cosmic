@@ -13,6 +13,10 @@ export interface DisplayedItem {
 	deviceType: DeviceType,
 	endpoint: boolean,
 
+	isBle?: boolean,
+	isPersonal?: boolean,
+	accountName?: string,
+
 	state?: State,
 	pin_code?: string,
 	files?: string[],
@@ -28,12 +32,14 @@ export const visibilityToNumber: { [key in Visibility]: number } = {
 	'Visible': 0,
 	'Invisible': 1,
 	'Temporarily': 2,
+	'SelfShare': 3,
 };
 
 export const numberToVisibility: { [key: number]: Visibility } = {
 	0: "Visible",
 	1: "Invisible",
 	2: "Temporarily",
+	3: "SelfShare",
 };
 
 export const autostartKey = "autostart";

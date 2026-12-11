@@ -5,16 +5,16 @@ use anyhow::anyhow;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
-use get_if_addrs::get_if_addrs;
+use get_if_addrs::{get_if_addrs, IfAddr};
 use hkdf::Hkdf;
 use num_bigint::{BigUint, ToBigInt};
+use once_cell::sync::Lazy;
 use p256::elliptic_curve::rand_core::OsRng;
 use p256::{PublicKey, SecretKey};
 use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use ts_rs::TS;
 
 use crate::CUSTOM_DOWNLOAD;
@@ -51,13 +51,9 @@ pub struct RemoteDeviceInfo {
 
 impl RemoteDeviceInfo {
     pub fn serialize(&self) -> Vec<u8> {
-        // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bit)
-        let mut endpoint_info: Vec<u8> = vec![((self.device_type.clone() as u8) << 1) & 0b111];
+        let mut endpoint_info: Vec<u8> = vec![((self.device_type.clone() as u8) << 1) & 0b1110];
+        endpoint_info.extend_from_slice(ENDPOINT_IDENTITY.as_slice());
 
-        // 16 bytes: unknown random bytes
-        endpoint_info.extend((0..16).map(|_| rand::rng().random_range(0..=255)));
-
-        // Device name in UTF-8 prefixed with 1-byte length
         let mut name_chars = self.name.as_bytes().to_vec();
         if name_chars.len() > 255 {
             name_chars.truncate(255);
@@ -67,63 +63,115 @@ impl RemoteDeviceInfo {
 
         endpoint_info
     }
+
+    pub fn serialize_with_identity(&self, identity: &[u8; 16], include_name: bool) -> Vec<u8> {
+        let vis_bit: u8 = if include_name { 0 } else { 1 << 4 };
+        let mut endpoint_info: Vec<u8> =
+            vec![vis_bit | (((self.device_type.clone() as u8) & 0x7) << 1)];
+        endpoint_info.extend_from_slice(identity);
+        if include_name {
+            let mut name_chars = self.name.as_bytes().to_vec();
+            if name_chars.len() > 255 {
+                name_chars.truncate(255);
+            }
+            endpoint_info.push(name_chars.len() as u8);
+            endpoint_info.extend(name_chars);
+        }
+        endpoint_info
+    }
+}
+
+/// Shared 16-byte identity (2B salt + 14B metadata key) so mDNS and BLE present
+/// the exact same device identity and Android merges them into one tile.
+pub static ENDPOINT_IDENTITY: Lazy<[u8; 16]> = Lazy::new(|| rand::rng().random());
+
+#[derive(Debug, Clone)]
+pub struct ParsedEndpointInfo {
+    pub device_type: DeviceType,
+    /// `true` = visible to Everyone (plaintext name present); `false` = Self-Share / Contacts (encrypted metadata key).
+    pub visible: bool,
+    pub salt: [u8; 2],
+    pub encrypted_metadata_key: [u8; 14],
+    pub name: Option<String>,
+}
+
+pub fn parse_endpoint_info_bytes(bytes: &[u8]) -> Result<ParsedEndpointInfo, anyhow::Error> {
+    if bytes.len() < 17 {
+        return Err(anyhow!("Endpoint info too short ({} bytes)", bytes.len()));
+    }
+
+    let first = bytes[0];
+    let visible = (first & 0x10) == 0;
+    let device_type = DeviceType::from_raw_value((first >> 1) & 0x7);
+    let salt: [u8; 2] = bytes[1..3].try_into()?;
+    let encrypted_metadata_key: [u8; 14] = bytes[3..17].try_into()?;
+
+    let name = if visible && bytes.len() >= 18 {
+        let name_len = bytes[17] as usize;
+        if 18 + name_len <= bytes.len() {
+            String::from_utf8(bytes[18..18 + name_len].to_vec()).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(ParsedEndpointInfo {
+        device_type,
+        visible,
+        salt,
+        encrypted_metadata_key,
+        name,
+    })
 }
 
 pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     let mut name_b = Vec::new();
-
-    let pcp: [u8; 1] = [0x23];
-    name_b.extend_from_slice(&pcp);
-
+    name_b.push(0x23);
     name_b.extend_from_slice(&endpoint_id);
-
-    let service_id: [u8; 3] = [0xFC, 0x9F, 0x5E];
-    name_b.extend_from_slice(&service_id);
-
-    let unknown_bytes: [u8; 2] = [0x00, 0x00];
-    name_b.extend_from_slice(&unknown_bytes);
-
+    name_b.extend_from_slice(&[0xFC, 0x9F, 0x5E]);
+    name_b.extend_from_slice(&[0x00, 0x00]);
     URL_SAFE_NO_PAD.encode(&name_b)
 }
 
 pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
     let mut record = Vec::new();
-
-    // 1 byte: Version(3 bits)|Visibility(1 bit)|Device Type(3 bits)|Reserved(1 bits)
-    // Device types: unknown=0, phone=1, tablet=2, laptop=3
-    record.push(device_type << 1);
-
-    let unknown_bytes = rand::rng().random::<[u8; 16]>();
-    record.extend_from_slice(&unknown_bytes);
+    record.push((device_type & 0x7) << 1);
+    record.extend_from_slice(ENDPOINT_IDENTITY.as_slice());
 
     let device_name = device_name.as_bytes();
-    let length = device_name.len() as u8;
+    let length = device_name.len().min(255) as u8;
     record.push(length);
-    record.extend_from_slice(device_name);
+    record.extend_from_slice(&device_name[..length as usize]);
 
     URL_SAFE_NO_PAD.encode(&record)
 }
 
-pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String), anyhow::Error> {
-    let decoded_bytes = URL_SAFE_NO_PAD.decode(encoded_str)?;
-    if decoded_bytes.len() < 19 {
-        return Err(anyhow!("Invalid data length"));
-    }
-
-    let device_type = (decoded_bytes[0] >> 1) & 0x7;
-    let name_length = decoded_bytes[17] as usize;
-    if 18 + name_length > decoded_bytes.len() {
-        return Err(anyhow!("Invalid name length"));
-    }
-
-    let device_name_bytes = &decoded_bytes[18..18 + name_length];
-    let device_name = String::from_utf8(device_name_bytes.to_vec())?;
-
-    Ok((DeviceType::from_raw_value(device_type), device_name))
+/// Builds an encrypted Self-Share ("Your Devices") mDNS endpoint_info record
+/// (visibility bit = 1, no plaintext device name, carrying `salt || encrypted_metadata_key`).
+pub fn gen_self_share_mdns_endpoint_info(device_type: u8, encrypted_identity: &[u8; 16]) -> String {
+    let mut record = Vec::with_capacity(17);
+    record.push(0x10 | ((device_type & 0x7) << 1));
+    record.extend_from_slice(encrypted_identity);
+    URL_SAFE_NO_PAD.encode(&record)
 }
 
-pub async fn stream_read_exact(
-    socket: &mut TcpStream,
+pub fn parse_mdns_endpoint_info_full(encoded_str: &str) -> Result<ParsedEndpointInfo, anyhow::Error> {
+    let decoded_bytes = URL_SAFE_NO_PAD.decode(encoded_str)?;
+    parse_endpoint_info_bytes(&decoded_bytes)
+}
+
+pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String), anyhow::Error> {
+    let parsed = parse_mdns_endpoint_info_full(encoded_str)?;
+    let name = parsed
+        .name
+        .ok_or_else(|| anyhow!("No plaintext device name in endpoint info"))?;
+    Ok((parsed.device_type, name))
+}
+
+pub async fn stream_read_exact<S: tokio::io::AsyncRead + Unpin>(
+    socket: &mut S,
     buf: &mut [u8],
 ) -> Result<(), anyhow::Error> {
     match socket.read_exact(buf).await {
@@ -135,15 +183,35 @@ pub async fn stream_read_exact(
 pub fn gen_ecdsa_keypair() -> (SecretKey, PublicKey) {
     let secret_key = SecretKey::random(&mut OsRng);
     let public_key = secret_key.public_key();
-
     (secret_key, public_key)
+}
+
+fn p256_coordinate(c: &[u8]) -> Result<[u8; 32], anyhow::Error> {
+    let significant = match c.iter().position(|&b| b != 0) {
+        Some(i) => &c[i..],
+        None => &[][..],
+    };
+    if significant.len() > 32 {
+        return Err(anyhow!("P-256 coordinate too long ({} bytes)", c.len()));
+    }
+    let mut out = [0u8; 32];
+    out[32 - significant.len()..].copy_from_slice(significant);
+    Ok(out)
+}
+
+pub fn p256_public_key(x: &[u8], y: &[u8]) -> Result<PublicKey, anyhow::Error> {
+    let mut sec1 = Vec::with_capacity(65);
+    sec1.push(0x04);
+    sec1.extend_from_slice(&p256_coordinate(x)?);
+    sec1.extend_from_slice(&p256_coordinate(y)?);
+    PublicKey::from_sec1_bytes(&sec1)
+        .map_err(|_| anyhow!("Peer sent an invalid P-256 public key"))
 }
 
 pub fn encode_point(unsigned: Bytes) -> Result<Vec<u8>, anyhow::Error> {
     let big_int = BigUint::from_bytes_be(&unsigned)
         .to_bigint()
         .ok_or_else(|| anyhow!("Failed to convert to bigint"))?;
-
     Ok(big_int.to_signed_bytes_be())
 }
 
@@ -178,20 +246,14 @@ pub fn to_four_digit_string(bytes: &Vec<u8>) -> String {
 pub fn gen_random(size: usize) -> Vec<u8> {
     let mut data = vec![0; size];
     rand::rng().fill_bytes(&mut data);
-
     data
 }
 
 pub fn get_download_dir() -> PathBuf {
     let cdown = CUSTOM_DOWNLOAD.read();
-    match cdown {
-        Ok(mg) => {
-            if mg.is_some() {
-                return mg.as_ref().unwrap().to_path_buf();
-            }
-        }
-        Err(_) => {
-            // TODO
+    if let Ok(mg) = cdown {
+        if let Some(ref p) = *mg {
+            return p.to_path_buf();
         }
     }
 
@@ -199,11 +261,62 @@ pub fn get_download_dir() -> PathBuf {
         if let Some(dd) = user_dirs.download_dir() {
             return dd.to_path_buf();
         }
-
         return user_dirs.home_dir().to_path_buf();
     }
 
     Path::new("/").to_path_buf()
+}
+
+pub fn local_ipv4() -> Option<[u8; 4]> {
+    pick_ipv4(None)
+}
+
+pub fn listen_ipv4() -> Option<[u8; 4]> {
+    pick_ipv4(crate::listen::listen_addrs().as_deref())
+}
+
+fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
+    let addrs = get_if_addrs().ok()?;
+    let mut fallback: Option<[u8; 4]> = None;
+    for ia in addrs {
+        if let std::net::IpAddr::V4(v4) = ia.ip() {
+            if v4.is_loopback() || v4.is_link_local() {
+                continue;
+            }
+            if scope.is_some_and(|s| !s.contains(&v4)) {
+                continue;
+            }
+            if v4.is_private() {
+                return Some(v4.octets());
+            }
+            fallback.get_or_insert(v4.octets());
+        }
+    }
+    fallback
+}
+
+pub fn same_subnet(remote: [u8; 4]) -> bool {
+    let Ok(addrs) = get_if_addrs() else {
+        return false;
+    };
+    let scope = crate::listen::listen_addrs();
+    let r = u32::from(Ipv4Addr::from(remote));
+    for ia in addrs {
+        if let IfAddr::V4(v4) = &ia.addr {
+            if v4.ip.is_loopback() || v4.ip.is_link_local() {
+                continue;
+            }
+            if scope.as_ref().is_some_and(|s| !s.contains(&v4.ip)) {
+                continue;
+            }
+            let ip = u32::from(v4.ip);
+            let mask = u32::from(v4.netmask);
+            if mask != 0 && (ip & mask) == (r & mask) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn is_not_self_ip(ip_address: &Ipv4Addr) -> bool {
@@ -214,7 +327,6 @@ pub fn is_not_self_ip(ip_address: &Ipv4Addr) -> bool {
             }
         }
     }
-
     true
 }
 
@@ -226,14 +338,21 @@ mod tests {
     fn test_gen_and_parse_mdns_info() {
         let device_name = "a_device_name";
         let device_type = DeviceType::Laptop;
-
-        dbg!(&device_type);
-        dbg!(device_type.clone() as u8);
-
         let info = gen_mdns_endpoint_info(device_type.clone() as u8, device_name);
         let parse_info = parse_mdns_endpoint_info(&info).unwrap();
-
         assert_eq!(parse_info.1, device_name);
         assert_eq!(parse_info.0, device_type);
+    }
+
+    #[test]
+    fn test_gen_and_parse_self_share_mdns_info() {
+        let id = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let info = gen_self_share_mdns_endpoint_info(DeviceType::Laptop as u8, &id);
+        let parsed = parse_mdns_endpoint_info_full(&info).unwrap();
+        assert!(!parsed.visible);
+        assert_eq!(parsed.device_type, DeviceType::Laptop);
+        assert_eq!(parsed.salt, [1, 2]);
+        assert_eq!(parsed.encrypted_metadata_key, id[2..]);
+        assert!(parsed.name.is_none());
     }
 }

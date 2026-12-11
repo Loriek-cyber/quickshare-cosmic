@@ -34,9 +34,9 @@
     }
   },
   "build": {
-    "beforeBuildCommand": "pnpm vite:build",
+    "beforeBuildCommand": "npm run vite:build",
     "frontendDist": "../dist",
-    "beforeDevCommand": "pnpm vite:dev",
+    "beforeDevCommand": "npm run vite:dev",
     "devUrl": "http://localhost:1420"
   },
   "productName": "rquickshare",
@@ -45,10 +45,14 @@
     "windows": [
       {
         "title": "RQuickShare",
-        "width": 900,
-        "height": 600,
+        "width": 760,
+        "height": 540,
+        "minWidth": 620,
+        "minHeight": 440,
         "resizable": true,
-        "fullscreen": false
+        "decorations": false,
+        "fullscreen": false,
+        "backgroundColor": "#06041b"
       }
     ],
     "security": {

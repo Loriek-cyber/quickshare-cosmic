@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use self::info::{InternalFileInfo, TransferMetadata};
+use crate::google::certs::DecryptedPublicCertificate;
 use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::utils::RemoteDeviceInfo;
 
@@ -16,6 +17,27 @@ pub use ble::*;
 mod blea;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use blea::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod gatt;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use gatt::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod l2cap;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use l2cap::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod migratable;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use migratable::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod ble_client;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use ble_client::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod hotspot;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use hotspot::*;
+
 mod inbound;
 pub use inbound::*;
 pub(crate) mod info;
@@ -58,14 +80,12 @@ pub struct InnerState {
     pub client_seq: i32,
     pub encryption_done: bool,
 
-    // Subject to be used-facing for progress, ...
     pub state: State,
     pub remote_device_info: Option<RemoteDeviceInfo>,
     pub pin_code: Option<String>,
     pub transfer_metadata: Option<TransferMetadata>,
     pub transferred_files: HashMap<i64, InternalFileInfo>,
 
-    // Everything needed for encryption/decryption/verif
     pub cipher_commitment: Option<CipherCommitment>,
     pub private_key: Option<SecretKey>,
     pub public_key: Option<PublicKey>,
@@ -77,11 +97,15 @@ pub struct InnerState {
     pub encrypt_key: Option<Vec<u8>>,
     pub send_hmac_key: Option<Vec<u8>>,
 
-    // Used to handle/track ingress transfer
+    /// Raw 32-byte UKEY2 auth string used by `PairedKeyEncryption` signing & verification.
+    pub raw_auth_token: Option<Vec<u8>>,
+    /// Decrypted personal-device certificate if resolved during discovery.
+    pub remote_cert: Option<DecryptedPublicCertificate>,
+    /// True once `PairedKeyEncryption` verified a personal device certificate.
+    pub is_personal: bool,
+
     pub text_payload: Option<TextPayloadInfo>,
-    // pub text_payload_id: i64,
-    // pub text_is_url: bool,
-    // pub wifi_ssid: Option<String>,
+    pub payload_chunk_counts: HashMap<i64, i32>,
     pub payload_buffers: HashMap<i64, Vec<u8>>,
 }
 
@@ -93,6 +117,7 @@ pub enum TextPayloadInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub enum TextPayloadType {
     Url,
     Text,
@@ -100,7 +125,7 @@ pub enum TextPayloadType {
 }
 
 impl TextPayloadInfo {
-    fn get_i64_value(&self) -> i64 {
+    pub(crate) fn get_i64_value(&self) -> i64 {
         match self {
             TextPayloadInfo::Url(value)
             | TextPayloadInfo::Text(value)

@@ -10,16 +10,20 @@ name = "core_bin"
 path = "src/bin.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bluer = { version = "0.17", features = ["full"], optional = true }
+libc = "0.2"
+bluer = { version = "0.17", features = ["bluetoothd", "l2cap", "rfcomm"], optional = true }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.dependencies]
 dbus = { version = "0.9", features = ["vendored"] }
 
 [dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
 anyhow = "1.0"
 base64 = "0.22"
 btleplug = { version = "0.11", optional = true }
 bytes = "1.10"
+ctr = "0.9"
 directories = "6.0"
 futures = "0.3"
 get_if_addrs = "0.5"
@@ -32,13 +36,15 @@ mdns-sd = { git = "https://github.com/Martichou/mdns-sd", branch = "unsolicited"
 mime_guess = "2.0"
 num-bigint = "0.4"
 once_cell = "1.20"
-p256 = { version = "0.13", features = ["ecdh"] }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 prost = "0.13"
 rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 sha2 = "0.10"
 sys_metrics = { git = "https://github.com/Martichou/sys_metrics" }
-tokio = { version = "1.43", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "io-util", "signal"] }
+tokio = { version = "1.43", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "io-util", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ts-rs = { version = "10.0", features = ["serde-compat", "uuid-impl", "chrono-impl"] }

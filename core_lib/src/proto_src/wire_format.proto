@@ -176,17 +176,21 @@ message PairedKeyEncryptionFrame {
 }
 
 // A paired key verification result packet sent between devices.
-// NEXT_ID=2
+// NEXT_ID=3
 message PairedKeyResultFrame {
   enum Status {
     UNKNOWN = 0;
     SUCCESS = 1;
     FAIL = 2;
     UNABLE = 3;
+    SHOULD_PROVISION = 4;
   }
 
   // The verification result.
   optional Status status = 1;
+
+  // OS type (1=ANDROID, 2=CHROME_OS, 3=WINDOWS, 4=APPLE, 100=LINUX)
+  optional int32 os_type = 2;
 }
 
 // A package containing certificate info to be shared to remote device offline.
