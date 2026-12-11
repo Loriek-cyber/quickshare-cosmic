@@ -42,6 +42,7 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 			name: el.meta?.source?.name ?? 'Unknown',
 			deviceType: el.meta?.source?.device_type ?? 'Unknown',
 			endpoint: false,
+			rtype: el.rtype ?? undefined,
 			isBle: el.id.startsWith('ble'),
 			isPersonal: Boolean(el.meta?.is_personal),
 
@@ -146,24 +147,87 @@ function removeRequest(vm: TauriVM, id: string) {
 	}
 }
 
+const ACTIVE_OUTBOUND_STATES = new Set(['SentUkeyClientInit', 'SentIntroduction', 'SendingFiles']);
+
 async function sendInfo(vm: TauriVM, eid: string) {
 	if (vm.outboundPayload === undefined) return;
 
 	const ei = vm.endpointsInfo.find((el) => el.id === eid);
 	if (!ei) return;
 
+	const targetName = (ei.name ?? '').trim().toLowerCase();
+	const alreadySending = vm.requests.some((req) => {
+		if (!req.state || !ACTIVE_OUTBOUND_STATES.has(req.state)) return false;
+		if (req.id === ei.id) return true;
+		const reqName = (req.meta?.source?.name ?? '').trim().toLowerCase();
+		return targetName.length > 0 && reqName === targetName;
+	});
+	if (alreadySending) return;
+
 	const isBle = !ei.ip || !ei.port || ei.id.startsWith('ble://');
 	if (!isBle && (!ei.ip || !ei.port)) return;
 
+	const payload = vm.outboundPayload;
 	const msg: SendInfo = {
 		id: ei.id,
 		name: ei.name ?? 'Unknown',
 		addr: isBle ? (ei.ble_addr ?? ei.id) : (ei.ip + ":" + ei.port),
-		ob: vm.outboundPayload,
+		ob: payload,
 		ble: isBle,
 	};
 
-	await vm.invoke('send_payload', { message: msg });
+	// Immediately clear selection, stop discovery (releasing BLE/mDNS radio
+	// before transfer starts), and insert an optimistic connecting entry so
+	// double-clicks or delayed BLE connects can never enqueue a second send.
+	vm.outboundPayload = undefined;
+	vm.discoveryRunning = false;
+	vm.endpointsInfo = [];
+
+	const optimistic: ChannelMessage = {
+		id: ei.id,
+		direction: 'LibToFront',
+		action: null,
+		rtype: 'Outbound',
+		state: 'SentUkeyClientInit',
+		meta: {
+			id: ei.id,
+			source: {
+				name: ei.name ?? 'Unknown',
+				device_type: ei.rtype ?? 'Unknown',
+			},
+			pin_code: null,
+			destination: null,
+			files: payload.Files,
+			text_type: null,
+			text_description: null,
+			text_payload: null,
+			total_bytes: 0 as unknown as bigint,
+			ack_bytes: 0 as unknown as bigint,
+			is_personal: ei.is_personal ?? null,
+		},
+	};
+	const existingIdx = vm.requests.findIndex((el) => el.id === ei.id);
+	if (existingIdx !== -1) {
+		vm.requests.splice(existingIdx, 1, optimistic);
+	} else {
+		vm.requests.push(optimistic);
+	}
+
+	try {
+		await vm.invoke('stop_discovery');
+	} catch (e) {
+		console.warn('stop_discovery failed before send', e);
+	}
+
+	try {
+		await vm.invoke('send_payload', { message: msg });
+	} catch (e) {
+		console.error('send_payload failed', e);
+		const idx = vm.requests.findIndex((el) => el.id === ei.id);
+		if (idx !== -1) {
+			vm.requests.splice(idx, 1, { ...optimistic, state: 'Disconnected' });
+		}
+	}
 }
 
 async function sendCmd(vm: TauriVM, id: string, action: ChannelAction) {

@@ -401,12 +401,23 @@ impl ReceiverAdvertiser {
             };
 
             let held_since = tokio::time::Instant::now();
+            let mut cycle_pending = false;
             loop {
+                let watch_wait = if cycle_pending {
+                    Duration::from_secs(3)
+                } else {
+                    Self::WATCH
+                };
                 tokio::select! {
                     _ = ctk.cancelled() => return Ok(()),
                     _ = ADV_CYCLE.notified() => {
-                        debug!("{RX_INNER_NAME}: advertisement consumed; cycling");
-                        break;
+                        if scanning_suppressed() {
+                            debug!("{RX_INNER_NAME}: deferring advert cycle while transfer is active");
+                            cycle_pending = true;
+                        } else {
+                            debug!("{RX_INNER_NAME}: advertisement consumed; cycling");
+                            break;
+                        }
                     }
                     changed = visibility.changed() => {
                         if changed.is_err() {
@@ -418,13 +429,20 @@ impl ReceiverAdvertiser {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(Self::WATCH) => {
+                    _ = tokio::time::sleep(watch_wait) => {
+                        if cycle_pending && !scanning_suppressed() {
+                            debug!("{RX_INNER_NAME}: running deferred advert cycle");
+                            break;
+                        }
+                        if scanning_suppressed() {
+                            continue;
+                        }
                         let live = self.adapter.active_advertising_instances().await.unwrap_or(0);
                         if (live as usize) < handles.len() {
                             warn!("{RX_INNER_NAME}: active instances ({live}) < expected ({}); re-registering", handles.len());
                             break;
                         }
-                        if held_since.elapsed() >= Self::REFRESH && !scanning_suppressed() {
+                        if held_since.elapsed() >= Self::REFRESH {
                             debug!("{RX_INNER_NAME}: refreshing advertisement");
                             break;
                         }

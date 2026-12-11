@@ -100,9 +100,15 @@
 						</div>
 					</div>
 
-					<div v-else-if="['SentIntroduction', 'SendingFiles', 'ReceivingFiles'].includes(item.state ?? 'Initial')">
+					<div v-else-if="['SentUkeyClientInit', 'SentIntroduction', 'SendingFiles', 'ReceivingFiles'].includes(item.state ?? 'Initial')">
 						<p class="mt-1 text-xs c-muted">
-							{{ ['SentIntroduction', 'SendingFiles'].includes(item.state ?? 'Initial') ? 'Invio in corso…' : 'Ricezione in corso…' }}
+							{{
+								item.state === 'SentUkeyClientInit'
+									? 'Connessione in corso…'
+									: ['SentIntroduction', 'SendingFiles'].includes(item.state ?? 'Initial')
+										? 'Invio in corso…'
+										: 'Ricezione in corso…'
+							}}
 						</p>
 						<p v-for="f in item.files ?? []" :key="f" class="text-xs truncate mt-0.5">
 							{{ f }}
@@ -119,7 +125,7 @@
 
 					<div v-else-if="item.state === 'Finished'">
 						<p class="mt-1 text-xs font-medium" style="color: var(--c-success);">
-							Ricevuto <span v-if="item.text_type">testo</span>
+							{{ item.rtype === 'Outbound' ? 'Inviato' : 'Ricevuto' }} <span v-if="item.text_type">testo</span>
 						</p>
 
 						<p v-for="f in item.files ?? []" :key="f" class="text-xs truncate mt-0.5">
@@ -330,10 +336,24 @@ export default {
 					let merged: ChannelMessage;
 					if (idx !== -1) {
 						const prev = this.requests.at(idx)!;
+						let nextMeta = cm.meta ?? prev.meta;
+						if (
+							cm.meta?.source?.device_type === 'Unknown' &&
+							prev.meta?.source?.device_type &&
+							prev.meta.source.device_type !== 'Unknown'
+						) {
+							nextMeta = {
+								...cm.meta,
+								source: {
+									...cm.meta.source,
+									device_type: prev.meta.source.device_type,
+								},
+							};
+						}
 						merged = {
 							...cm,
 							state: cm.state ?? prev.state,
-							meta: cm.meta ?? prev.meta,
+							meta: nextMeta,
 						};
 						this.requests.splice(idx, 1, merged);
 					} else {
@@ -355,17 +375,31 @@ export default {
 						}
 					}
 
+					// Reset completion trackers if a new transfer starts for an existing id
+					if (
+						merged.state &&
+						['SentUkeyClientInit', 'SentIntroduction', 'SendingFiles', 'WaitingForUserConsent', 'ReceivingFiles'].includes(merged.state)
+					) {
+						this.finishedAt.delete(merged.id);
+						this.handledFinished.delete(merged.id);
+						if (merged.state !== 'WaitingForUserConsent') {
+							this.autoAcceptedIds.delete(merged.id);
+						}
+					}
+
 					// Track completion time for auto-clear timer
 					if (
 						merged.state &&
-						['Finished', 'Cancelled', 'Rejected', 'Disconnected'].includes(merged.state) &&
-						!this.finishedAt.has(merged.id)
+						['Finished', 'Cancelled', 'Rejected', 'Disconnected'].includes(merged.state)
 					) {
-						this.finishedAt.set(merged.id, Date.now());
+						this.autoAcceptedIds.delete(merged.id);
+						if (!this.finishedAt.has(merged.id)) {
+							this.finishedAt.set(merged.id, Date.now());
+						}
 					}
 
-					// Automatic URI / text / file clipboard handling on Finished
-					if (merged.state === 'Finished' && !this.handledFinished.has(merged.id)) {
+					// Automatic URI / text / file clipboard handling on inbound Finished
+					if (merged.state === 'Finished' && merged.rtype !== 'Outbound' && !this.handledFinished.has(merged.id)) {
 						this.handledFinished.add(merged.id);
 						const textType = merged.meta?.text_type;
 						const textPayload = merged.meta?.text_payload;
@@ -408,6 +442,10 @@ export default {
 
 					if (!ei.present) {
 						if (idx !== -1) this.endpointsInfo.splice(idx, 1);
+						return;
+					}
+
+					if (!this.discoveryRunning) {
 						return;
 					}
 

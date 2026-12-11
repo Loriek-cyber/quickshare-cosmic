@@ -102,12 +102,14 @@ impl MDnsDiscovery {
 
                                     let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    if tokio::time::timeout(
-                                        std::time::Duration::from_secs(3),
-                                        TcpStream::connect(&ip_port),
-                                    )
-                                    .await
-                                    .is_ok_and(|r| r.is_ok())
+                                    if !ctk.is_cancelled()
+                                        && tokio::time::timeout(
+                                            std::time::Duration::from_secs(3),
+                                            TcpStream::connect(&ip_port),
+                                        )
+                                        .await
+                                        .is_ok_and(|r| r.is_ok())
+                                        && !ctk.is_cancelled()
                                     {
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
@@ -141,11 +143,24 @@ impl MDnsDiscovery {
                                 _ => {}
                             }
                         }
-                        Err(err) => error!("MDnsDiscovery: error: {}", err),
+                        Err(err) => {
+                            error!("MDnsDiscovery: receiver closed/error: {}", err);
+                            break;
+                        }
                     }
                 }
             }
         }
+
+        let _ = self.daemon.stop_browse(service_type);
+        if let Ok(shutdown_rx) = self.daemon.shutdown() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                shutdown_rx.recv_async(),
+            )
+            .await;
+        }
+        info!("MDnsDiscovery: service daemon shut down");
 
         Ok(())
     }

@@ -1,5 +1,6 @@
 import { State } from '@martichou/core_lib/bindings/State';
 import { DeviceType } from '@martichou/core_lib/bindings/DeviceType';
+import { TransferType } from '@martichou/core_lib/bindings/TransferType';
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 
 export interface ToDelete {
@@ -12,6 +13,7 @@ export interface DisplayedItem {
 	name: string,
 	deviceType: DeviceType,
 	endpoint: boolean,
+	rtype?: TransferType,
 
 	isBle?: boolean,
 	isPersonal?: boolean,
@@ -48,7 +50,7 @@ export const startminimizedKey = "startminimized";
 export const visibilityKey = "visibility";
 export const downloadPathKey = "download_path";
 export const stateToDisplay: Array<Partial<State>> = ["ReceivedPairedKeyResult", "WaitingForUserConsent", "ReceivingFiles", "Disconnected",
-	"Finished", "SentIntroduction", "SendingFiles", "Cancelled", "Rejected"]
+	"Finished", "SentUkeyClientInit", "SentIntroduction", "SendingFiles", "Cancelled", "Rejected"]
 
 export interface Toast {
 	id: number;

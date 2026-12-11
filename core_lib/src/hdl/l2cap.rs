@@ -7,9 +7,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast::Sender;
 use tokio_util::sync::CancellationToken;
 
-use crate::channel::ChannelMessage;
+use crate::channel::{ChannelDirection, ChannelMessage, TransferType};
 use crate::errors::AppError;
-use crate::hdl::{cycle_advert_when_peer_gone, BleScanSuppressor, InboundRequest};
+use crate::hdl::{cycle_advert_when_peer_gone, BleScanSuppressor, InboundRequest, State};
 
 const INNER_NAME: &str = "L2capServer";
 
@@ -451,8 +451,11 @@ async fn run_inbound(
     tcp_port: u16,
     local_eid: Option<[u8; 4]>,
 ) {
+    // Keep BLE background scanning suppressed for the full lifetime of the
+    // transfer (including after a Wi-Fi bandwidth upgrade closes the L2CAP link).
+    let _suppressor = BleScanSuppressor::new();
     let session_id = format!("ble-l2cap-{}", rand::random::<u32>());
-    let mut ir = InboundRequest::new(socket, session_id, sender);
+    let mut ir = InboundRequest::new(socket, session_id.clone(), sender.clone());
     ir.set_bwu_tcp_port(tcp_port);
     if let Some(eid) = local_eid {
         ir.set_local_endpoint_id(eid);
@@ -460,13 +463,51 @@ async fn run_inbound(
     loop {
         if let Err(e) = ir.handle().await {
             if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
-                debug!("{INNER_NAME}: inbound ended: {e}");
+                if !matches!(
+                    ir.state.state,
+                    State::Initial | State::Finished | State::Cancelled | State::Rejected
+                ) {
+                    ir.abort_transport();
+                    let _ = sender.send(ChannelMessage {
+                        id: session_id.clone(),
+                        direction: ChannelDirection::LibToFront,
+                        rtype: Some(TransferType::Inbound),
+                        state: Some(State::Disconnected),
+                        ..Default::default()
+                    });
+                    error!("{INNER_NAME}: inbound failed ({:?}): {e}", ir.state.state);
+                } else {
+                    debug!("{INNER_NAME}: inbound ended: {e}");
+                }
             }
             break;
         }
         if ir.take_bwu_pending() || ir.bwu_retry_due() {
             if let Err(e) = ir.do_bwu().await {
-                warn!("{INNER_NAME}: BWU failed, staying on L2CAP: {e}");
+                if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
+                    if !matches!(
+                        ir.state.state,
+                        State::Initial
+                            | State::Finished
+                            | State::Cancelled
+                            | State::Rejected
+                            | State::Disconnected
+                    ) {
+                        ir.cleanup_partial_files();
+                        ir.abort_transport();
+                        let _ = sender.send(ChannelMessage {
+                            id: session_id.clone(),
+                            direction: ChannelDirection::LibToFront,
+                            rtype: Some(TransferType::Inbound),
+                            state: Some(State::Disconnected),
+                            ..Default::default()
+                        });
+                        error!("{INNER_NAME}: inbound failed during BWU ({:?}): {e}", ir.state.state);
+                    } else {
+                        debug!("{INNER_NAME}: inbound ended during BWU: {e}");
+                    }
+                }
+                break;
             }
         }
     }

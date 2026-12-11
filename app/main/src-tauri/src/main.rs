@@ -230,8 +230,12 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
                     }
                     rs2js_channelmessage(info, &capp_handle);
                 }
-                Err(e) => {
-                    error!("RecvError: message_sender: {e}");
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("RecvError: message_sender lagged by {n} messages");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    debug!("message_sender closed, exiting receiver task");
+                    break;
                 }
             }
         }
@@ -247,8 +251,12 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
 
             match rinfo {
                 Ok(info) => rs2js_endpointinfo(info, &capp_handle),
-                Err(e) => {
-                    error!("RecvError: dch_sender: {e}");
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("RecvError: dch_sender lagged by {n} messages");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    debug!("dch_sender closed, exiting receiver task");
+                    break;
                 }
             }
         }
@@ -268,7 +276,8 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
                     let _ = set_visibility(&capp_handle, *v);
                 }
                 Err(e) => {
-                    error!("RecvError: visibility_receiver: {e}");
+                    debug!("visibility_receiver closed ({e}), exiting receiver task");
+                    break;
                 }
             }
         }
@@ -295,8 +304,12 @@ fn spawn_receiver_tasks(app_handle: &AppHandle) {
                         last_sent = std::time::Instant::now();
                     }
                 }
-                Err(e) => {
-                    error!("RecvError: ble_receiver: {e}");
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("RecvError: ble_receiver lagged by {n} messages");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    debug!("ble_receiver closed, exiting receiver task");
+                    break;
                 }
             }
         }

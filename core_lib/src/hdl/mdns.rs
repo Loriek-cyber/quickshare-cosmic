@@ -80,6 +80,8 @@ impl MDnsServer {
         let mut visibility = *self.visibility_receiver.borrow();
         let mut interval = interval_at(Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
 
+        let mut ble_closed = false;
+
         if visibility != Visibility::Invisible {
             self.daemon.register(self.service_info.clone())?;
         }
@@ -93,10 +95,16 @@ impl MDnsServer {
                 r = monitor.recv_async() => {
                     match r {
                         Ok(_) => continue,
-                        Err(err) => return Err(err.into()),
+                        Err(err) => {
+                            let _ = self.daemon.shutdown();
+                            return Err(err.into());
+                        }
                     }
                 }
-                _ = self.visibility_receiver.changed() => {
+                res = self.visibility_receiver.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
                     visibility = *self.visibility_receiver.borrow_and_update();
                     debug!("{INNER_NAME}: visibility changed: {visibility:?}");
 
@@ -118,12 +126,20 @@ impl MDnsServer {
                         }
                     }
                 }
-                _ = ble_receiver.recv() => {
-                    if visibility == Visibility::Invisible {
-                        continue;
+                res = ble_receiver.recv(), if !ble_closed => {
+                    match res {
+                        Ok(()) => {
+                            if visibility == Visibility::Invisible {
+                                continue;
+                            }
+                            debug!("{INNER_NAME}: ble_receiver got event, resending mDNS announcement");
+                            let _ = self.daemon.register_resend(self.service_info.get_fullname());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            ble_closed = true;
+                        }
                     }
-                    debug!("{INNER_NAME}: ble_receiver got event, resending mDNS announcement");
-                    let _ = self.daemon.register_resend(self.service_info.get_fullname());
                 }
                 _ = interval.tick() => {
                     if visibility != Visibility::Temporarily {
@@ -136,9 +152,13 @@ impl MDnsServer {
             }
         }
 
-        let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-        if let Ok(event) = receiver.recv() {
-            info!("MDnsServer: service unregistered: {:?}", &event);
+        if let Ok(receiver) = self.daemon.unregister(self.service_info.get_fullname()) {
+            if let Ok(event) = receiver.recv_timeout(Duration::from_secs(2)) {
+                info!("MDnsServer: service unregistered: {:?}", &event);
+            }
+        }
+        if let Ok(shutdown_rx) = self.daemon.shutdown() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), shutdown_rx.recv_async()).await;
         }
 
         Ok(())

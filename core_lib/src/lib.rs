@@ -270,6 +270,10 @@ impl RQS {
         &mut self,
         sender: broadcast::Sender<EndpointInfo>,
     ) -> Result<(), anyhow::Error> {
+        // Cancel any previous discovery tasks before starting new ones so
+        // mDNS daemons and BLE advertisers/scanners are never orphaned.
+        self.stop_discovery();
+
         let tracker = self
             .tracker
             .as_ref()

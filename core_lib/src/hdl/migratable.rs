@@ -31,6 +31,12 @@ impl crate::hdl::WifiUpgradable for MigratableStream {
             _ => None,
         }
     }
+
+    fn abort_transport(&self) {
+        if let MigratableStream::Tcp(s) = self {
+            crate::hdl::outbound::abort_tcp_socket(s);
+        }
+    }
 }
 
 impl AsyncRead for MigratableStream {

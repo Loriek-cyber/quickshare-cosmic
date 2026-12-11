@@ -180,6 +180,49 @@ pub async fn stream_read_exact<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Read one `[u32 BE len][frame]` off `socket`, accumulating in `rx_buf`.
+///
+/// Cancel-safe: a partly received frame stays in `rx_buf`, so dropping this
+/// future (a `select!` branch losing, a timeout firing) and calling it again
+/// later resumes the same frame without losing bytes or corrupting framing.
+pub async fn read_frame_resumable<S: tokio::io::AsyncRead + Unpin>(
+    socket: &mut S,
+    rx_buf: &mut Vec<u8>,
+    max_frame_len: usize,
+) -> Result<Vec<u8>, anyhow::Error> {
+    loop {
+        let have = rx_buf.len();
+        let want = if have < 4 {
+            4
+        } else {
+            let len = u32::from_be_bytes(rx_buf[..4].try_into()?) as usize;
+            if len == 0 || len > max_frame_len {
+                error!("Message length invalid: {len}");
+                return Err(anyhow!("bad frame length {len}"));
+            }
+            if have == 4 + len {
+                let mut frame = std::mem::take(rx_buf);
+                frame.drain(..4);
+                return Ok(frame);
+            }
+            if rx_buf.capacity() < 4 + len {
+                rx_buf.reserve(4 + len - have);
+            }
+            4 + len
+        };
+
+        // Never read past the current frame: nothing of the next one may be
+        // left behind in `rx_buf` when the socket is swapped.
+        let n = (&mut *socket)
+            .take((want - have) as u64)
+            .read_buf(rx_buf)
+            .await?;
+        if n == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+    }
+}
+
 pub fn gen_ecdsa_keypair() -> (SecretKey, PublicKey) {
     let secret_key = SecretKey::random(&mut OsRng);
     let public_key = secret_key.public_key();
@@ -275,8 +318,40 @@ pub fn listen_ipv4() -> Option<[u8; 4]> {
     pick_ipv4(crate::listen::listen_addrs().as_deref())
 }
 
+pub(crate) fn is_virtual_iface_name(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "docker", "br-", "veth", "virbr", "podman", "cni", "flannel", "kube", "lxc", "lxd",
+        "incus", "tun", "tap", "wg", "tailscale", "zt", "vmnet", "vboxnet", "waydroid", "cali",
+        "cilium", "p2p-", "lo",
+    ];
+    let lower = name.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn is_iface_down(name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(state) = std::fs::read_to_string(format!("/sys/class/net/{name}/operstate")) {
+            let s = state.trim();
+            return s.eq_ignore_ascii_case("down")
+                || s.eq_ignore_ascii_case("dormant")
+                || s.eq_ignore_ascii_case("notpresent")
+                || s.eq_ignore_ascii_case("lowerlayerdown");
+        }
+    }
+    let _ = name;
+    false
+}
+
+fn is_preferred_lan_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("wl") || lower.starts_with("en") || lower.starts_with("eth")
+}
+
 fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
     let addrs = get_if_addrs().ok()?;
+    let mut preferred_private: Option<[u8; 4]> = None;
+    let mut other_private: Option<[u8; 4]> = None;
     let mut fallback: Option<[u8; 4]> = None;
     for ia in addrs {
         if let std::net::IpAddr::V4(v4) = ia.ip() {
@@ -286,13 +361,23 @@ fn pick_ipv4(scope: Option<&[Ipv4Addr]>) -> Option<[u8; 4]> {
             if scope.is_some_and(|s| !s.contains(&v4)) {
                 continue;
             }
-            if v4.is_private() {
-                return Some(v4.octets());
+            // When not explicitly bound to a specific IP/iface, ignore container,
+            // VPN, bridge, and administratively down interfaces (e.g. docker0).
+            if scope.is_none() && (is_virtual_iface_name(&ia.name) || is_iface_down(&ia.name)) {
+                continue;
             }
-            fallback.get_or_insert(v4.octets());
+            if v4.is_private() {
+                if is_preferred_lan_iface(&ia.name) {
+                    preferred_private.get_or_insert(v4.octets());
+                } else {
+                    other_private.get_or_insert(v4.octets());
+                }
+            } else {
+                fallback.get_or_insert(v4.octets());
+            }
         }
     }
-    fallback
+    preferred_private.or(other_private).or(fallback)
 }
 
 pub fn same_subnet(remote: [u8; 4]) -> bool {
@@ -307,6 +392,9 @@ pub fn same_subnet(remote: [u8; 4]) -> bool {
                 continue;
             }
             if scope.as_ref().is_some_and(|s| !s.contains(&v4.ip)) {
+                continue;
+            }
+            if scope.is_none() && (is_virtual_iface_name(&ia.name) || is_iface_down(&ia.name)) {
                 continue;
             }
             let ip = u32::from(v4.ip);
@@ -354,5 +442,19 @@ mod tests {
         assert_eq!(parsed.salt, [1, 2]);
         assert_eq!(parsed.encrypted_metadata_key, id[2..]);
         assert!(parsed.name.is_none());
+    }
+
+    #[test]
+    fn test_virtual_iface_filter() {
+        assert!(is_virtual_iface_name("docker0"));
+        assert!(is_virtual_iface_name("br-123456"));
+        assert!(is_virtual_iface_name("veth0abc"));
+        assert!(is_virtual_iface_name("virbr0"));
+        assert!(is_virtual_iface_name("wg0"));
+        assert!(is_virtual_iface_name("tailscale0"));
+        assert!(!is_virtual_iface_name("wlp4s0"));
+        assert!(!is_virtual_iface_name("wlan0"));
+        assert!(!is_virtual_iface_name("enp3s0"));
+        assert!(!is_virtual_iface_name("eth0"));
     }
 }

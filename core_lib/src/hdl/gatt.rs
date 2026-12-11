@@ -14,9 +14,9 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::channel::ChannelMessage;
+use crate::channel::{ChannelDirection, ChannelMessage, TransferType};
 use crate::errors::AppError;
-use crate::hdl::{request_advert_cycle, BleScanSuppressor, InboundRequest};
+use crate::hdl::{request_advert_cycle, BleScanSuppressor, InboundRequest, State};
 
 const INNER_NAME: &str = "ReceiverGattServer";
 
@@ -320,11 +320,12 @@ async fn weave_session_inner(
     let (mut weave_rd, mut weave_wr) = tokio::io::split(weave_side);
     let isender = sender.clone();
     tokio::spawn(async move {
+        let _suppressor = BleScanSuppressor::new();
         let session_id = format!("ble-weave-{}", rand::random::<u32>());
         let mut ir = InboundRequest::new(
             crate::hdl::MigratableStream::Ble(inbound_side),
-            session_id,
-            isender,
+            session_id.clone(),
+            isender.clone(),
         );
         ir.set_bwu_tcp_port(tcp_port);
         if let Some(eid) = local_eid {
@@ -333,13 +334,51 @@ async fn weave_session_inner(
         loop {
             if let Err(e) = ir.handle().await {
                 if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
-                    debug!("{INNER_NAME}: weave inbound ended: {e}");
+                    if !matches!(
+                        ir.state.state,
+                        State::Initial | State::Finished | State::Cancelled | State::Rejected
+                    ) {
+                        ir.abort_transport();
+                        let _ = isender.send(ChannelMessage {
+                            id: session_id.clone(),
+                            direction: ChannelDirection::LibToFront,
+                            rtype: Some(TransferType::Inbound),
+                            state: Some(State::Disconnected),
+                            ..Default::default()
+                        });
+                        error!("{INNER_NAME}: weave inbound failed ({:?}): {e}", ir.state.state);
+                    } else {
+                        debug!("{INNER_NAME}: weave inbound ended: {e}");
+                    }
                 }
                 break;
             }
             if ir.take_bwu_pending() || ir.bwu_retry_due() {
                 if let Err(e) = ir.do_bwu().await {
-                    warn!("{INNER_NAME}: BWU failed, staying on BLE: {e}");
+                    if !matches!(e.downcast_ref(), Some(AppError::NotAnError)) {
+                        if !matches!(
+                            ir.state.state,
+                            State::Initial
+                                | State::Finished
+                                | State::Cancelled
+                                | State::Rejected
+                                | State::Disconnected
+                        ) {
+                            ir.cleanup_partial_files();
+                            ir.abort_transport();
+                            let _ = isender.send(ChannelMessage {
+                                id: session_id.clone(),
+                                direction: ChannelDirection::LibToFront,
+                                rtype: Some(TransferType::Inbound),
+                                state: Some(State::Disconnected),
+                                ..Default::default()
+                            });
+                            error!("{INNER_NAME}: weave inbound failed during BWU ({:?}): {e}", ir.state.state);
+                        } else {
+                            debug!("{INNER_NAME}: weave inbound ended during BWU: {e}");
+                        }
+                    }
+                    break;
                 }
             }
         }

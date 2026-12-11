@@ -193,7 +193,11 @@ pub async fn scan_once(
     adapter: &Adapter,
     timeout: Duration,
     want_name: Option<&str>,
+    ctk: &CancellationToken,
 ) -> Result<Vec<BleTarget>, anyhow::Error> {
+    if ctk.is_cancelled() {
+        return Ok(Vec::new());
+    }
     if let Err(e) = adapter
         .set_discovery_filter(DiscoveryFilter {
             transport: DiscoveryTransport::Le,
@@ -214,6 +218,7 @@ pub async fn scan_once(
 
     loop {
         let ev = tokio::select! {
+            _ = ctk.cancelled() => return Ok(Vec::new()),
             _ = tokio::time::sleep_until(wake) => break,
             ev = events.next() => match ev { Some(e) => e, None => break },
         };
@@ -295,8 +300,12 @@ fn discovery_suppressed() -> bool {
     DISCOVERY_SUPPRESSORS.load(Ordering::SeqCst) > 0
 }
 
-async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>, anyhow::Error> {
-    if discovery_suppressed() {
+async fn scan_all(
+    adapter: &Adapter,
+    window: Duration,
+    ctk: &CancellationToken,
+) -> Result<Vec<BleTarget>, anyhow::Error> {
+    if discovery_suppressed() || ctk.is_cancelled() {
         return Ok(Vec::new());
     }
     if let Err(e) = adapter
@@ -317,10 +326,11 @@ async fn scan_all(adapter: &Adapter, window: Duration) -> Result<Vec<BleTarget>,
     loop {
         let notified = DISCOVERY_NOTIFY.notified();
         tokio::pin!(notified);
-        if discovery_suppressed() {
+        if discovery_suppressed() || ctk.is_cancelled() {
             break;
         }
         let ev = tokio::select! {
+            _ = ctk.cancelled() => break,
             _ = tokio::time::sleep_until(deadline) => break,
             _ = &mut notified => {
                 if discovery_suppressed() { break; }
@@ -361,6 +371,7 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
         }
     };
     let _ = adapter.set_powered(true).await;
+    let _scan_suppressor = crate::hdl::BleScanSuppressor::new();
     info!("{INNER_NAME}: BLE recipient discovery starting");
 
     loop {
@@ -379,8 +390,11 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
                 _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
             }
         }
-        match scan_all(&adapter, DISCOVERY_WINDOW).await {
+        match scan_all(&adapter, DISCOVERY_WINDOW, &ctk).await {
             Ok(found) => {
+                if ctk.is_cancelled() {
+                    break;
+                }
                 for t in found {
                     let _ = sender.send(EndpointInfo {
                         id: format!("ble://{}", t.rdi.name),

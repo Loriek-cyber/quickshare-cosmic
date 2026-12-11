@@ -16,6 +16,7 @@ const INNER_NAME: &str = "BleListener";
 
 const SCAN_WINDOW: Duration = Duration::from_secs(3);
 const SCAN_PAUSE: Duration = Duration::from_secs(7);
+const SCAN_BUSY_BACKOFF: Duration = Duration::from_secs(30);
 const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const ALERT_RATE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -74,10 +75,12 @@ impl BleListener {
         let mut events = self.adapter.events().await?;
         let mut last_alert: SystemTime = SystemTime::UNIX_EPOCH;
         let mut scanning = false;
-        let mut phase_deadline = Instant::now();
+        let mut scan_dirty = false;
+        // Let ReceiverAdvertiser & GATT register cleanly before starting the first BLE scan.
+        let mut phase_deadline = Instant::now() + Duration::from_secs(2);
 
         loop {
-            let wake = if scanning {
+            let wake = if scanning || scan_dirty {
                 phase_deadline.min(Instant::now() + Duration::from_millis(500))
             } else {
                 phase_deadline
@@ -92,11 +95,18 @@ impl BleListener {
                     if scanning && Instant::now() < phase_deadline && !scanning_suppressed() {
                         continue;
                     }
-                    if scanning {
+                    if scanning || (scan_dirty && (scanning_suppressed() || Instant::now() >= phase_deadline)) {
                         match tokio::time::timeout(DBUS_CALL_TIMEOUT, self.adapter.stop_scan()).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => debug!("{INNER_NAME}: couldn't stop scan: {e}"),
-                            Err(_) => debug!("{INNER_NAME}: stop_scan timed out"),
+                            Ok(Ok(())) => {
+                                scan_dirty = false;
+                            }
+                            Ok(Err(e)) => {
+                                debug!("{INNER_NAME}: couldn't stop scan: {e}");
+                                scan_dirty = false;
+                            }
+                            Err(_) => {
+                                debug!("{INNER_NAME}: stop_scan timed out");
+                            }
                         }
                         scanning = false;
                         phase_deadline = Instant::now() + SCAN_PAUSE;
@@ -109,14 +119,44 @@ impl BleListener {
                         ).await {
                             Ok(Ok(())) => {
                                 scanning = true;
+                                scan_dirty = false;
                                 phase_deadline = Instant::now() + SCAN_WINDOW;
                             }
                             Ok(Err(e)) => {
-                                warn!("{INNER_NAME}: couldn't start scan: {e}");
-                                phase_deadline = Instant::now() + SCAN_PAUSE;
+                                let msg = e.to_string();
+                                if msg.to_ascii_lowercase().contains("in progress") {
+                                    // BlueZ already has a discovery session active (e.g. after a
+                                    // prior start_scan timeout, or another D-Bus client); try
+                                    // stopping our own stale session. If stop_scan fails, another
+                                    // client owns the scan, so back off longer instead of hammering BlueZ.
+                                    debug!("{INNER_NAME}: scan already in progress; stopping stale scan");
+                                    match tokio::time::timeout(
+                                        DBUS_CALL_TIMEOUT,
+                                        self.adapter.stop_scan(),
+                                    ).await {
+                                        Ok(Ok(())) => {
+                                            scan_dirty = false;
+                                            phase_deadline = Instant::now() + SCAN_PAUSE;
+                                        }
+                                        _ => {
+                                            scan_dirty = false;
+                                            phase_deadline = Instant::now() + SCAN_BUSY_BACKOFF;
+                                        }
+                                    }
+                                } else {
+                                    warn!("{INNER_NAME}: couldn't start scan: {e}");
+                                    phase_deadline = Instant::now() + SCAN_PAUSE;
+                                }
                             }
                             Err(_) => {
-                                warn!("{INNER_NAME}: start_scan timed out");
+                                warn!("{INNER_NAME}: start_scan timed out; stopping potentially active scan");
+                                // BlueZ may have started discovery right after our D-Bus timeout;
+                                // mark dirty and attempt stop_scan so the radio is released.
+                                scan_dirty = true;
+                                let _ = tokio::time::timeout(
+                                    DBUS_CALL_TIMEOUT,
+                                    self.adapter.stop_scan(),
+                                ).await;
                                 phase_deadline = Instant::now() + SCAN_PAUSE;
                             }
                         }
@@ -146,8 +186,8 @@ impl BleListener {
             }
         }
 
-        if scanning {
-            let _ = self.adapter.stop_scan().await;
+        if scanning || scan_dirty {
+            let _ = tokio::time::timeout(DBUS_CALL_TIMEOUT, self.adapter.stop_scan()).await;
         }
         Ok(())
     }

@@ -12,7 +12,7 @@ use p256::elliptic_curve::sec1::ToEncodedPoint;
 use prost::Message;
 use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
@@ -155,6 +155,12 @@ const SMALL_RECEIVE_BYTES: u64 = 1024 * 1024;
 /// How long the sender gets to answer a role-switch request with its hotspot.
 const ROLE_SWITCH_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum idle time between incoming frames while actively receiving files.
+/// Nearby Connections sends KeepAlives every ~5s and times out at 30s, so 45s
+/// of complete silence means the link is dead / half-open — abort promptly so
+/// any HotspotGuard/JoinGuard is dropped and Wi-Fi is restored.
+const INBOUND_RECEIVE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Read one `[u32 BE len][frame]` off `socket`, accumulating in `rx_buf`.
 ///
 /// Cancel-safe: a partly received frame stays in `rx_buf`, so dropping this
@@ -165,35 +171,7 @@ async fn read_frame_resumable<S: AsyncRead + Unpin>(
     socket: &mut S,
     rx_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, anyhow::Error> {
-    loop {
-        let have = rx_buf.len();
-        let want = if have < 4 {
-            4
-        } else {
-            let len = u32::from_be_bytes(rx_buf[..4].try_into()?) as usize;
-            // Not unreasonably big, to avoid allocation attacks.
-            if len > SANE_FRAME_LENGTH as usize {
-                error!("Message length too big");
-                return Err(anyhow!("bad frame length {len}"));
-            }
-            if have == 4 + len {
-                let mut frame = std::mem::take(rx_buf);
-                frame.drain(..4);
-                return Ok(frame);
-            }
-            4 + len
-        };
-
-        // Never read past the current frame: nothing of the next one may be
-        // left behind in `rx_buf` when the socket is swapped.
-        let n = (&mut *socket)
-            .take((want - have) as u64)
-            .read_buf(rx_buf)
-            .await?;
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-        }
-    }
+    crate::utils::read_frame_resumable(socket, rx_buf, SANE_FRAME_LENGTH as usize).await
 }
 
 #[derive(Debug)]
@@ -237,6 +215,8 @@ pub struct InboundRequest<S = TcpStream> {
     /// throttle UI updates (~20 Hz) instead of broadcasting + sleeping on
     /// every 64 KiB chunk.
     last_progress_emit: Option<tokio::time::Instant>,
+    /// Idle read timeout applied while `state == State::ReceivingFiles`.
+    receive_stall_timeout: Duration,
     /// Keeps a hotspot we host for the upgrade alive for the length of the
     /// transfer; torn down (and Wi-Fi restored) on drop.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -245,9 +225,76 @@ pub struct InboundRequest<S = TcpStream> {
     /// the length of the transfer; leaves it (and restores Wi-Fi) on drop.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     join_guard: Option<crate::hdl::JoinGuard>,
+    /// Tracks incomplete files created on disk by this inbound session so they
+    /// are unlinked on drop if the session ends abnormally. Declared AFTER
+    /// `state` so `state.transferred_files` closes all `File` handles first.
+    partial_files_guard: PartialFilesGuard,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
+#[derive(Debug, Default)]
+struct PartialFilesGuard {
+    paths: std::collections::HashMap<i64, PathBuf>,
+}
+
+impl Drop for PartialFilesGuard {
+    fn drop(&mut self) {
+        for (_, path) in self.paths.drain() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    info!("inbound(drop): removed incomplete file {:?}", path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!(
+                        "inbound(drop): failed to remove incomplete file {:?}: {e}",
+                        path
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Close any open incomplete inbound file handles and delete their partial files
+/// from disk. Completed files have already been removed from `transferred_files`,
+/// and entries with `file: None` were never created on disk by this session.
+fn cleanup_partial_files_in_state(state: &mut InnerState, guard: &mut PartialFilesGuard) {
+    for (id, mut info) in state.transferred_files.drain() {
+        guard.paths.remove(&id);
+        if let Some(file) = info.file.take() {
+            drop(file);
+            match std::fs::remove_file(&info.file_url) {
+                Ok(()) => {
+                    info!(
+                        "inbound: removed incomplete file {:?} ({}/{} bytes)",
+                        info.file_url, info.bytes_transferred, info.total_size
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!(
+                        "inbound: failed to remove incomplete file {:?}: {e}",
+                        info.file_url
+                    );
+                }
+            }
+        }
+    }
+    for (_, path) in guard.paths.drain() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                info!("inbound: removed incomplete file {:?}", path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!("inbound: failed to remove incomplete file {:?}: {e}", path);
+            }
+        }
+    }
+}
+
+#[allow(private_bounds)]
+impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequest<S> {
     pub fn new(socket: S, id: String, sender: Sender<ChannelMessage>) -> Self {
         let receiver = sender.subscribe();
 
@@ -258,7 +305,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 server_seq: 0,
                 client_seq: 0,
                 state: State::Initial,
-                encryption_done: true,
+                encryption_done: false,
                 ..Default::default()
             },
             sender,
@@ -275,11 +322,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             local_endpoint_id: None,
             plaintext_channel: false,
             last_progress_emit: None,
+            receive_stall_timeout: INBOUND_RECEIVE_STALL_TIMEOUT,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hotspot_guard: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             join_guard: None,
+            partial_files_guard: PartialFilesGuard::default(),
         }
+    }
+
+    /// Abortively tear down the underlying TCP socket (SO_LINGER=0) on transfer
+    /// error, stall, or cancellation so the OS immediately discards buffered data.
+    pub fn abort_transport(&self) {
+        self.socket.abort_transport();
+    }
+
+    /// Close still-open incomplete file handles and delete their partial files
+    /// from disk so failed, stalled, or cancelled transfers don't leave corrupted
+    /// files behind.
+    pub fn cleanup_partial_files(&mut self) {
+        cleanup_partial_files_in_state(&mut self.state, &mut self.partial_files_guard);
     }
 
     /// Enable Wi-Fi bandwidth upgrade for this (BLE) session.
@@ -443,19 +505,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         read_frame_resumable(&mut self.socket, &mut self.rx_buf).await
     }
 
-    /// Read one encrypted frame from the current channel and return the decrypted
-    /// OfflineFrame (advancing client_seq). Used to drain the BLE channel during a
-    /// bandwidth upgrade without dispatching to the payload state machine.
-    async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
-        let data = self.read_frame().await?;
+    /// Decode a raw wire frame body into an `OfflineFrame` (decrypting and
+    /// advancing `client_seq` unless `plaintext_channel` is active).
+    async fn decode_encrypted_offline_frame(
+        &mut self,
+        data: &[u8],
+    ) -> Result<OfflineFrame, anyhow::Error> {
         if data.is_empty() {
             return Err(anyhow!("bad frame length 0"));
         }
         if self.plaintext_channel {
-            return Ok(OfflineFrame::decode(&*data)?);
+            return Ok(OfflineFrame::decode(data)?);
         }
 
-        let smsg = SecureMessage::decode(&*data)?;
+        let smsg = SecureMessage::decode(data)?;
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
         hmac.update(&smsg.header_and_body);
         if hmac.verify_slice(&smsg.signature).is_err() {
@@ -479,7 +542,63 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
         Ok(OfflineFrame::decode(d2d_msg.message())?)
     }
 
+    /// Read one encrypted frame from the current channel and return the decrypted
+    /// OfflineFrame (advancing client_seq). Used to drain the BLE channel during a
+    /// bandwidth upgrade without dispatching to the payload state machine.
+    async fn read_encrypted_offline_frame(&mut self) -> Result<OfflineFrame, anyhow::Error> {
+        let data = self.read_frame().await?;
+        self.decode_encrypted_offline_frame(&data).await
+    }
+
+    async fn handle_ui_action(&mut self, action: &ChannelAction) -> Result<(), anyhow::Error> {
+        match action {
+            ChannelAction::AcceptTransfer => {
+                if let Err(e) = self.accept_transfer().await {
+                    self.cleanup_partial_files();
+                    return Err(e);
+                }
+            }
+            ChannelAction::RejectTransfer => {
+                self.cleanup_partial_files();
+                self.update_state(
+                    |e| {
+                        e.state = State::Rejected;
+                    },
+                    true,
+                )
+                .await;
+
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    self.reject_transfer(Some(
+                        sharing_nearby::connection_response_frame::Status::Reject,
+                    )),
+                )
+                .await;
+                self.abort_transport();
+                return Err(anyhow!(crate::errors::AppError::NotAnError));
+            }
+            ChannelAction::CancelTransfer => {
+                self.cleanup_partial_files();
+                self.update_state(
+                    |e| {
+                        e.state = State::Cancelled;
+                    },
+                    true,
+                )
+                .await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), self.disconnection()).await;
+                self.abort_transport();
+                return Err(anyhow!(crate::errors::AppError::NotAnError));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
+        let receiving = self.state.state == State::ReceivingFiles;
+        let stall_deadline = tokio::time::Instant::now() + self.receive_stall_timeout;
+
         tokio::select! {
             i = self.receiver.recv() => {
                 match i {
@@ -493,44 +612,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                         }
                         if let Some(action) = &channel_msg.action {
                             debug!("inbound: got: {:?}", channel_msg);
-                            match action {
-                                ChannelAction::AcceptTransfer => {
-                                    self.accept_transfer().await?;
-                                },
-                                ChannelAction::RejectTransfer => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = State::Rejected;
-                                        },
-                                        true,
-                                    ).await;
-
-                                    self.reject_transfer(Some(
-                                        sharing_nearby::connection_response_frame::Status::Reject
-                                    )).await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                                ChannelAction::CancelTransfer => {
-                                    self.update_state(
-                                        |e| {
-                                            e.state = State::Cancelled;
-                                        },
-                                        true,
-                                    ).await;
-                                    self.disconnection().await?;
-                                    return Err(anyhow!(crate::errors::AppError::NotAnError));
-                                },
-                            }
+                            self.handle_ui_action(action).await?;
                         }
 
                     }
-                    Err(e) => {
-                        error!("inbound: channel error: {}", e);
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        self.cleanup_partial_files();
+                        return Err(anyhow!("inbound: broadcast channel closed"));
                     }
                 }
             },
             frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => {
-                self._handle(frame?).await?
+                match frame {
+                    Ok(data) => {
+                        if let Err(e) = self._handle(data).await {
+                            if self.state.state != State::Finished {
+                                self.cleanup_partial_files();
+                            }
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => {
+                        if self.state.state != State::Finished {
+                            self.cleanup_partial_files();
+                        }
+                        return Err(e);
+                    }
+                }
+            },
+            _ = tokio::time::sleep_until(stall_deadline), if receiving => {
+                warn!("inbound: stalled in ReceivingFiles for {:?}; aborting transfer", self.receive_stall_timeout);
+                self.cleanup_partial_files();
+                self.abort_transport();
+                return Err(anyhow!("inbound transfer stalled (no data received)"));
             }
         }
 
@@ -992,6 +1107,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     .as_ref()
                     .ok_or_else(|| anyhow!("Missing required fields"))?;
 
+                if payload_transfer.packet_type() == PacketType::Control {
+                    use location_nearby_connections::payload_transfer_frame::control_message::EventType as CtrlEvent;
+                    if let Some(cm) = payload_transfer.control_message.as_ref() {
+                        match cm.event() {
+                            CtrlEvent::PayloadCanceled => {
+                                info!("inbound: peer sent PAYLOAD_CANCELED");
+                                self.cleanup_partial_files();
+                                self.update_state(|e| e.state = State::Cancelled, true).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    self.disconnection(),
+                                )
+                                .await;
+                                self.abort_transport();
+                                return Err(anyhow!(crate::errors::AppError::NotAnError));
+                            }
+                            CtrlEvent::PayloadError => {
+                                warn!("inbound: peer reported PAYLOAD_ERROR");
+                                self.cleanup_partial_files();
+                                self.abort_transport();
+                                return Err(anyhow!("peer reported PAYLOAD_ERROR"));
+                            }
+                            other => {
+                                debug!("inbound: ignoring PayloadTransfer control event {other:?}");
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
                 let header = payload_transfer
                     .payload_header
                     .as_ref()
@@ -1062,6 +1207,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
                         if (chunk.flags() & 1) == 1 {
                             debug!("Chunk flags & 1 == 1 ?? End of data ??");
+                            let buffer = self
+                                .state
+                                .payload_buffers
+                                .remove(&payload_id)
+                                .unwrap_or_default();
 
                             if self.state.text_payload.is_some()
                                 && self.state.text_payload.as_ref().unwrap().get_i64_value()
@@ -1121,7 +1271,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                     true,
                                 )
                                 .await;
-                                self.disconnection().await?;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    self.disconnection(),
+                                )
+                                .await;
                                 return Err(anyhow!(crate::errors::AppError::NotAnError));
                             } else {
                                 let inner_frame = sharing_nearby::Frame::decode(buffer.as_slice())?;
@@ -1163,7 +1317,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                             file_internal
                                 .file
                                 .as_ref()
-                                .unwrap()
+                                .ok_or_else(|| {
+                                    anyhow!("File handle not open for payload {payload_id}")
+                                })?
                                 .write_all_at(chunk.body(), current_offset as u64)?;
                             file_internal.bytes_transferred += chunk_size as i64;
                             let file_done =
@@ -1187,8 +1343,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                 should_emit,
                             )
                             .await;
-                        } else if (chunk.flags() & 1) == 1 {
+                        }
+                        if (chunk.flags() & 1) == 1 {
+                            if let Some(fi) = self.state.transferred_files.get(&payload_id) {
+                                if fi.total_size >= 0 && fi.bytes_transferred < fi.total_size {
+                                    return Err(anyhow!(
+                                        "File payload {} truncated ({}/{} bytes)",
+                                        payload_id,
+                                        fi.bytes_transferred,
+                                        fi.total_size
+                                    ));
+                                }
+                            }
                             self.state.transferred_files.remove(&payload_id);
+                            self.partial_files_guard.paths.remove(&payload_id);
                             if self.state.transferred_files.is_empty() {
                                 info!("Transfer finished");
                                 self.update_state(
@@ -1198,7 +1366,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                                     true,
                                 )
                                 .await;
-                                self.disconnection().await?;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    self.disconnection(),
+                                )
+                                .await;
                                 return Err(anyhow!(crate::errors::AppError::NotAnError));
                             }
                         }
@@ -1215,8 +1387,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                trace!("Sending keepalive");
-                self.send_keepalive(true).await?;
+                let is_ack = v1_frame
+                    .keep_alive
+                    .as_ref()
+                    .and_then(|k| k.ack)
+                    .unwrap_or(false);
+                if !is_ack {
+                    trace!("Sending keepalive ack");
+                    self.send_keepalive(true).await?;
+                }
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
                 // A BWU frame outside do_bwu: the phone finishing (or retrying)
@@ -1277,6 +1456,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                     self.encrypt_and_send(&ack).await?;
                 }
             }
+            location_nearby_connections::v1_frame::FrameType::Disconnection => {
+                debug!("inbound: peer sent DISCONNECTION");
+                self.cleanup_partial_files();
+                self.abort_transport();
+                return Err(anyhow!("peer sent DISCONNECTION"));
+            }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
             }
@@ -1302,6 +1487,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
 
         if v1_frame.r#type() == sharing_nearby::v1_frame::FrameType::Cancel {
             info!("Transfer canceled");
+            self.cleanup_partial_files();
             self.update_state(
                 |e| {
                     e.state = State::Cancelled;
@@ -1309,7 +1495,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
                 true,
             )
             .await;
-            self.disconnection().await?;
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.disconnection()).await;
+            self.abort_transport();
             return Err(anyhow!(crate::errors::AppError::NotAnError));
         }
 
@@ -1645,7 +1832,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             }),
         };
 
-        if self.state.encryption_done {
+        if self.state.encryption_done && self.state.encrypt_key.is_some() {
             self.encrypt_and_send(&frame).await
         } else {
             self.send_frame(frame.encode_to_vec()).await
@@ -1653,6 +1840,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
     }
 
     async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
+        if self.state.state != State::WaitingForUserConsent {
+            debug!(
+                "inbound: ignoring duplicate/out-of-state AcceptTransfer in state {:?}",
+                self.state.state
+            );
+            return Ok(());
+        }
+
         let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
 
         for id in ids {
@@ -1661,6 +1856,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             let file = File::create(&mfi.file_url)?;
             info!("Created file: {:?}", file);
             mfi.file = Some(file);
+            self.partial_files_guard
+                .paths
+                .insert(id, mfi.file_url.clone());
         }
 
         let frame = sharing_nearby::Frame {
@@ -1920,7 +2118,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
             }),
         };
 
-        if self.state.encryption_done {
+        if self.state.encryption_done && self.state.encrypt_key.is_some() {
             self.encrypt_and_send(&ack_frame).await
         } else {
             self.send_frame(ack_frame.encode_to_vec()).await
@@ -2008,18 +2206,24 @@ impl InboundRequest<crate::hdl::MigratableStream> {
     /// before the swap is what guarantees no payload bytes are lost — a
     /// fixed-count drain deadlocks a mid-payload switch (the count is consumed
     /// by chunks, the peer's LAST_WRITE is never read, and it waits forever).
-    async fn drain_prior_channel(&mut self) -> Result<(), anyhow::Error> {
+    async fn drain_prior_channel(&mut self) -> Result<Vec<OfflineFrame>, anyhow::Error> {
         use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
 
-        self.encrypt_and_send(&Self::bwu_frame(
-            EventType::LastWriteToPriorChannel,
-            None,
-            None,
-        ))
-        .await?;
+        if let Err(e) = self
+            .encrypt_and_send(&Self::bwu_frame(
+                EventType::LastWriteToPriorChannel,
+                None,
+                None,
+            ))
+            .await
+        {
+            debug!("BWU drain: prior channel already closed on LAST_WRITE ({e})");
+            return Ok(Vec::new());
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         let mut peer_last_write = false;
         let mut peer_safe_to_close = false;
+        let mut buffered = Vec::new();
         while !(peer_last_write && peer_safe_to_close) {
             let offline = match tokio::time::timeout_at(
                 deadline,
@@ -2069,15 +2273,14 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                     // Never write to a channel we already LAST_WRITE'd.
                 }
                 _ => {
-                    // In-flight payload (and any late handshake frames): process
-                    // so nothing is lost across the switch.
-                    if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU drain: error processing frame: {e}");
-                    }
+                    // Defer non-BWU frames until AFTER swapping to TCP so any
+                    // response (e.g. PairedKeyResult) is written on the new
+                    // channel instead of the already-LAST_WRITE'd prior channel.
+                    buffered.push(offline);
                 }
             }
         }
-        Ok(())
+        Ok(buffered)
     }
 
     /// Close out the prior (BLE) channel after `drain_prior_channel`: send the
@@ -2152,39 +2355,108 @@ impl InboundRequest<crate::hdl::MigratableStream> {
 
         // The offer names one address; with a bind list in force, listen on
         // just that one rather than the wildcard.
-        let ip = crate::utils::listen_ipv4()
-            .ok_or_else(|| anyhow!("no local IPv4 address for bandwidth upgrade"))?;
+        let Some(ip) = crate::utils::listen_ipv4() else {
+            warn!("BWU: no local IPv4 address for bandwidth upgrade; falling back");
+            self.bwu_failure_fallback();
+            return Ok(());
+        };
         let bind_ip = match crate::listen::bind_targets() {
             Some(_) => std::net::Ipv4Addr::from(ip),
             None => std::net::Ipv4Addr::UNSPECIFIED,
         };
-        let listener = tokio::net::TcpListener::bind((bind_ip, 0)).await?;
-        let port = listener.local_addr()?.port();
+        let listener = match tokio::net::TcpListener::bind((bind_ip, 0)).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("BWU: TCP bind failed ({e}); staying on BLE");
+                self.bwu_failure_fallback();
+                return Ok(());
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(a) => a.port(),
+            Err(e) => {
+                warn!("BWU: couldn't read listener local_addr ({e}); staying on BLE");
+                self.bwu_failure_fallback();
+                return Ok(());
+            }
+        };
 
         // Offer WIFI_LAN over the encrypted BLE channel.
-        self.send_upgrade_path_available(ip, port).await?;
+        if let Err(e) = self.send_upgrade_path_available(ip, port).await {
+            if self.state.state != State::Finished {
+                self.cleanup_partial_files();
+            }
+            return Err(e);
+        }
 
         // Wait for the phone to connect over TCP -- while KEEPING the BLE
-        // channel read: a phone whose Wi-Fi is still down reports
-        // UPGRADE_FAILURE over BLE and then waits for the session to carry
-        // on. Blocking deaf in accept() here stalled exactly those transfers
-        // to death. Generous deadline: rejoining Wi-Fi can take beyond 15s.
+        // channel and UI actions read: a phone whose Wi-Fi is still down reports
+        // UPGRADE_FAILURE over BLE and then waits for the session to carry on,
+        // and user Accept/Reject/Cancel or peer Cancel/Disconnection must take
+        // effect immediately.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut rx_closed = false;
         let mut tcp = loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((s, peer)) => {
-                        info!("BWU: phone connected over TCP from {peer}");
-                        break s;
+            enum LanEv {
+                Accepted(Result<(tokio::net::TcpStream, std::net::SocketAddr), std::io::Error>),
+                UiAction(ChannelAction),
+                Frame(Result<Vec<u8>, anyhow::Error>),
+                Timeout,
+                None,
+            }
+            let ev = tokio::select! {
+                accepted = listener.accept() => LanEv::Accepted(accepted),
+                msg = self.receiver.recv(), if !rx_closed => match msg {
+                    Ok(cm)
+                        if cm.id == self.state.id
+                            && cm.direction != ChannelDirection::LibToFront =>
+                    {
+                        match cm.action {
+                            Some(action) => LanEv::UiAction(action),
+                            None => LanEv::None,
+                        }
                     }
-                    Err(e) => {
-                        warn!("BWU: TCP accept failed ({e}); staying on BLE");
-                        self.bwu_failure_fallback();
-                        return Ok(());
+                    Ok(_) => LanEv::None,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => LanEv::None,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        rx_closed = true;
+                        LanEv::None
                     }
                 },
-                frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => LanEv::Frame(frame),
+                _ = tokio::time::sleep_until(deadline) => LanEv::Timeout,
+            };
+            match ev {
+                LanEv::Accepted(Ok((s, peer))) => {
+                    info!("BWU: phone connected over TCP from {peer}");
+                    break s;
+                }
+                LanEv::Accepted(Err(e)) => {
+                    warn!("BWU: TCP accept failed ({e}); staying on BLE");
+                    self.bwu_failure_fallback();
+                    return Ok(());
+                }
+                LanEv::UiAction(action) => {
+                    self.handle_ui_action(&action).await?;
+                }
+                LanEv::Frame(raw) => {
+                    let offline = match raw {
+                        Ok(data) => match self.decode_encrypted_offline_frame(&data).await {
+                            Ok(f) => f,
+                            Err(e) => {
+                                if self.state.state != State::Finished {
+                                    self.cleanup_partial_files();
+                                }
+                                return Err(e);
+                            }
+                        },
+                        Err(e) => {
+                            if self.state.state != State::Finished {
+                                self.cleanup_partial_files();
+                            }
+                            return Err(e);
+                        }
+                    };
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2201,32 +2473,54 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         return Ok(());
                     }
                     // Keep the handshake moving (paired-key frames, keep-alives,
-                    // even the consent response arrive here).
+                    // consent/cancel/disconnection arrive here).
                     if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU wait: error processing frame: {e}");
+                        if self.state.state != State::Finished {
+                            self.cleanup_partial_files();
+                        }
+                        return Err(e);
                     }
                 }
-                _ = tokio::time::sleep_until(deadline) => {
+                LanEv::Timeout => {
                     warn!("BWU: no TCP upgrade within timeout; staying on BLE");
                     self.bwu_failure_fallback();
                     return Ok(());
                 }
+                LanEv::None => {}
             }
         };
 
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = read_frame_from(&mut tcp).await?;
+        let intro = match tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp))
+            .await
+        {
+            Ok(Ok(data)) => data,
+            Ok(Err(e)) => {
+                warn!("BWU: upgrade TCP closed before CLIENT_INTRODUCTION ({e}); staying on BLE");
+                self.bwu_failure_fallback();
+                return Ok(());
+            }
+            Err(_) => {
+                warn!("BWU: timed out waiting for CLIENT_INTRODUCTION on TCP; staying on BLE");
+                self.bwu_failure_fallback();
+                return Ok(());
+            }
+        };
         if let Ok(f) = OfflineFrame::decode(&*intro) {
             debug!(
                 "BWU: TCP intro frame type={:?}",
                 f.v1.as_ref().map(|v| v.r#type())
             );
         }
-        send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await?;
+        if let Err(e) = send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await {
+            warn!("BWU: failed sending CLIENT_INTRODUCTION_ACK on TCP ({e}); staying on BLE");
+            self.bwu_failure_fallback();
+            return Ok(());
+        }
 
         let _ = tcp.set_nodelay(true);
         // Drain the BLE channel completely, then close & swap.
-        self.drain_prior_channel().await?;
+        let drained = self.drain_prior_channel().await?;
         self.close_prior_channel().await;
 
         // Swap to the TCP channel; the payload loop resumes over Wi-Fi.
@@ -2237,6 +2531,14 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // after a channel switch); also un-sticks a sender waiting to see the
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
+        for frame in drained {
+            if let Err(e) = self.process_offline_frame(frame).await {
+                if self.state.state != State::Finished {
+                    self.cleanup_partial_files();
+                }
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -2311,21 +2613,64 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // anywhere from one to several seconds. Giving up early and hosting
         // our own while the phone's is still starting loses the transfer.
         let deadline = tokio::time::Instant::now() + ROLE_SWITCH_OFFER_TIMEOUT;
+        let mut rx_closed = false;
         let offer = loop {
-            let offline = match tokio::time::timeout_at(
-                deadline,
-                self.read_encrypted_offline_frame(),
-            )
-            .await
-            {
-                Ok(Ok(f)) => f,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
+            enum RoleEv {
+                UiAction(ChannelAction),
+                Frame(Result<Vec<u8>, anyhow::Error>),
+                Timeout,
+                None,
+            }
+            let ev = tokio::select! {
+                msg = self.receiver.recv(), if !rx_closed => match msg {
+                    Ok(cm)
+                        if cm.id == self.state.id
+                            && cm.direction != ChannelDirection::LibToFront =>
+                    {
+                        match cm.action {
+                            Some(action) => RoleEv::UiAction(action),
+                            None => RoleEv::None,
+                        }
+                    }
+                    Ok(_) => RoleEv::None,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => RoleEv::None,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        rx_closed = true;
+                        RoleEv::None
+                    }
+                },
+                frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => RoleEv::Frame(frame),
+                _ = tokio::time::sleep_until(deadline) => RoleEv::Timeout,
+            };
+            let offline = match ev {
+                RoleEv::UiAction(action) => {
+                    self.handle_ui_action(&action).await?;
+                    continue;
+                }
+                RoleEv::Timeout => {
                     info!(
                         "BWU: phone didn't answer UPGRADE_PATH_REQUEST in time; falling back to local hotspot"
                     );
                     return Ok(false);
                 }
+                RoleEv::None => continue,
+                RoleEv::Frame(raw) => match raw {
+                    Ok(data) => match self.decode_encrypted_offline_frame(&data).await {
+                        Ok(f) => f,
+                        Err(e) => {
+                            if self.state.state != State::Finished {
+                                self.cleanup_partial_files();
+                            }
+                            return Err(e);
+                        }
+                    },
+                    Err(e) => {
+                        if self.state.state != State::Finished {
+                            self.cleanup_partial_files();
+                        }
+                        return Err(e);
+                    }
+                },
             };
             let frame_type = offline.v1.as_ref().map(|v| v.r#type());
             if frame_type == Some(FrameType::BandwidthUpgradeNegotiation) {
@@ -2356,7 +2701,10 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 }
             }
             if let Err(e) = self.process_offline_frame(offline).await {
-                debug!("BWU: role-switch wait: error processing frame: {e}");
+                if self.state.state != State::Finished {
+                    self.cleanup_partial_files();
+                }
+                return Err(e);
             }
         };
 
@@ -2442,13 +2790,25 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 supports_disabling_encryption: Some(offer_disables_enc),
             }),
         );
-        send_frame_on(&mut tcp, &intro.encode_to_vec()).await?;
+        if let Err(e) = send_frame_on(&mut tcp, &intro.encode_to_vec()).await {
+            warn!("BWU: role-switch TCP failed sending CLIENT_INTRODUCTION ({e}); falling back");
+            return Ok(false);
+        }
         if wants_ack {
-            let _ = tokio::time::timeout(Duration::from_secs(3), read_frame_from(&mut tcp)).await;
+            match tokio::time::timeout(Duration::from_secs(3), read_frame_from(&mut tcp)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    warn!("BWU: role-switch TCP closed before CLIENT_INTRODUCTION_ACK ({e}); falling back");
+                    return Ok(false);
+                }
+                Err(_) => {
+                    warn!("BWU: role-switch timed out waiting for CLIENT_INTRODUCTION_ACK; proceeding");
+                }
+            }
         }
 
         // Drain the BLE channel while it's still encrypted, then close & swap.
-        self.drain_prior_channel().await?;
+        let drained = self.drain_prior_channel().await?;
         self.close_prior_channel().await;
 
         self.join_guard = Some(guard);
@@ -2460,6 +2820,14 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         }
         info!("BWU: upgraded via phone-hosted {medium:?} ({freq} MHz); payload continues over TCP");
         let _ = self.send_keepalive(false).await;
+        for frame in drained {
+            if let Err(e) = self.process_offline_frame(frame).await {
+                if self.state.state != State::Finished {
+                    self.cleanup_partial_files();
+                }
+                return Err(e);
+            }
+        }
         Ok(true)
     }
 
@@ -2476,7 +2844,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         match self.try_role_switch_join().await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
-            Err(e) => warn!("BWU: role switch error ({e}); falling back to local hotspot"),
+            Err(e) => return Err(e),
         }
 
         let guard = match crate::hdl::start_hotspot().await {
@@ -2489,9 +2857,34 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                 return Ok(());
             }
         };
-        let listener =
-            tokio::net::TcpListener::bind((guard.gateway, crate::hdl::HOTSPOT_TCP_PORT)).await?;
-        let port = listener.local_addr()?.port();
+        let listener = match tokio::net::TcpListener::bind((
+            guard.gateway,
+            crate::hdl::HOTSPOT_TCP_PORT,
+        ))
+        .await
+        {
+            Ok(l) => l,
+            Err(_) => match tokio::net::TcpListener::bind((guard.gateway, 0)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!("BWU: couldn't bind hotspot TCP listener ({e}); staying on BLE");
+                    drop(guard);
+                    self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+                    self.schedule_bwu_retry();
+                    return Ok(());
+                }
+            },
+        };
+        let port = match listener.local_addr() {
+            Ok(a) => a.port(),
+            Err(e) => {
+                warn!("BWU: couldn't inspect hotspot TCP listener addr ({e}); staying on BLE");
+                drop(guard);
+                self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+                self.schedule_bwu_retry();
+                return Ok(());
+            }
+        };
         info!(
             "BWU: hosting hotspot '{}' (gateway {}:{port}) for the sender to join",
             guard.ssid, guard.gateway
@@ -2509,32 +2902,93 @@ impl InboundRequest<crate::hdl::MigratableStream> {
             supports_client_introduction_ack: Some(true),
             ..Default::default()
         };
-        self.encrypt_and_send(&Self::bwu_frame(
-            EventType::UpgradePathAvailable,
-            Some(info),
-            None,
-        ))
-        .await?;
+        if let Err(e) = self
+            .encrypt_and_send(&Self::bwu_frame(
+                EventType::UpgradePathAvailable,
+                Some(info),
+                None,
+            ))
+            .await
+        {
+            drop(guard);
+            if self.state.state != State::Finished {
+                self.cleanup_partial_files();
+            }
+            return Err(e);
+        }
 
         // The phone must enable its radio, join our network and get DHCP —
-        // allow generously, while keeping the BLE channel read.
+        // allow generously, while keeping the BLE channel and UI actions read.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut rx_closed = false;
         let mut tcp = loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((s, peer)) => {
-                        info!("BWU: sender joined our hotspot and connected from {peer}");
-                        break s;
+            enum HotspotEv {
+                Accepted(Result<(tokio::net::TcpStream, std::net::SocketAddr), std::io::Error>),
+                UiAction(ChannelAction),
+                Frame(Result<Vec<u8>, anyhow::Error>),
+                Timeout,
+                None,
+            }
+            let ev = tokio::select! {
+                accepted = listener.accept() => HotspotEv::Accepted(accepted),
+                msg = self.receiver.recv(), if !rx_closed => match msg {
+                    Ok(cm)
+                        if cm.id == self.state.id
+                            && cm.direction != ChannelDirection::LibToFront =>
+                    {
+                        match cm.action {
+                            Some(action) => HotspotEv::UiAction(action),
+                            None => HotspotEv::None,
+                        }
                     }
-                    Err(e) => {
-                        warn!("BWU: accept on the hotspot failed ({e}); staying on BLE");
-                        self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
-                        self.schedule_bwu_retry();
-                        return Ok(());
+                    Ok(_) => HotspotEv::None,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => HotspotEv::None,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        rx_closed = true;
+                        HotspotEv::None
                     }
                 },
-                frame = self.read_encrypted_offline_frame() => {
-                    let offline = frame?;
+                frame = read_frame_resumable(&mut self.socket, &mut self.rx_buf) => HotspotEv::Frame(frame),
+                _ = tokio::time::sleep_until(deadline) => HotspotEv::Timeout,
+            };
+            match ev {
+                HotspotEv::Accepted(Ok((s, peer))) => {
+                    info!("BWU: sender joined our hotspot and connected from {peer}");
+                    break s;
+                }
+                HotspotEv::Accepted(Err(e)) => {
+                    warn!("BWU: accept on the hotspot failed ({e}); staying on BLE");
+                    drop(guard);
+                    self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+                    self.schedule_bwu_retry();
+                    return Ok(());
+                }
+                HotspotEv::UiAction(action) => {
+                    if let Err(e) = self.handle_ui_action(&action).await {
+                        drop(guard);
+                        return Err(e);
+                    }
+                }
+                HotspotEv::Frame(raw) => {
+                    let offline = match raw {
+                        Ok(data) => match self.decode_encrypted_offline_frame(&data).await {
+                            Ok(f) => f,
+                            Err(e) => {
+                                drop(guard);
+                                if self.state.state != State::Finished {
+                                    self.cleanup_partial_files();
+                                }
+                                return Err(e);
+                            }
+                        },
+                        Err(e) => {
+                            drop(guard);
+                            if self.state.state != State::Finished {
+                                self.cleanup_partial_files();
+                            }
+                            return Err(e);
+                        }
+                    };
                     let is_upgrade_failure = offline
                         .v1
                         .as_ref()
@@ -2547,36 +3001,67 @@ impl InboundRequest<crate::hdl::MigratableStream> {
                         .unwrap_or(false);
                     if is_upgrade_failure {
                         warn!("BWU: sender couldn't join our hotspot (UPGRADE_FAILURE); staying on BLE");
+                        drop(guard);
                         self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
                         self.schedule_bwu_retry();
                         return Ok(());
                     }
                     if let Err(e) = self.process_offline_frame(offline).await {
-                        debug!("BWU hotspot wait: error processing frame: {e}");
+                        drop(guard);
+                        if self.state.state != State::Finished {
+                            self.cleanup_partial_files();
+                        }
+                        return Err(e);
                     }
                 }
-                _ = tokio::time::sleep_until(deadline) => {
+                HotspotEv::Timeout => {
                     warn!("BWU: sender never joined our hotspot; staying on BLE");
+                    drop(guard);
                     self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
                     self.schedule_bwu_retry();
                     return Ok(());
                 }
+                HotspotEv::None => {}
             }
         };
 
         // Plaintext CLIENT_INTRODUCTION → CLIENT_INTRODUCTION_ACK on the new socket.
-        let intro = read_frame_from(&mut tcp).await?;
+        let intro = match tokio::time::timeout(Duration::from_secs(5), read_frame_from(&mut tcp))
+            .await
+        {
+            Ok(Ok(data)) => data,
+            Ok(Err(e)) => {
+                warn!("BWU: hotspot TCP closed before CLIENT_INTRODUCTION ({e}); staying on BLE");
+                drop(guard);
+                self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+                self.schedule_bwu_retry();
+                return Ok(());
+            }
+            Err(_) => {
+                warn!("BWU: timed out waiting for CLIENT_INTRODUCTION on hotspot TCP; staying on BLE");
+                drop(guard);
+                self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+                self.schedule_bwu_retry();
+                return Ok(());
+            }
+        };
         if let Ok(f) = OfflineFrame::decode(&*intro) {
             debug!(
                 "BWU: hotspot intro frame type={:?}",
                 f.v1.as_ref().map(|v| v.r#type())
             );
         }
-        send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await?;
+        if let Err(e) = send_frame_on(&mut tcp, &Self::bwu_ack_frame().encode_to_vec()).await {
+            warn!("BWU: failed sending CLIENT_INTRODUCTION_ACK on hotspot TCP ({e}); staying on BLE");
+            drop(guard);
+            self.bwu_try_hotspot = crate::utils::listen_ipv4().is_none();
+            self.schedule_bwu_retry();
+            return Ok(());
+        }
 
         let _ = tcp.set_nodelay(true);
         // Drain the BLE channel completely, then close & swap.
-        self.drain_prior_channel().await?;
+        let drained = self.drain_prior_channel().await?;
         self.close_prior_channel().await;
 
         self.hotspot_guard = Some(guard);
@@ -2587,6 +3072,14 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // after a channel switch); also un-sticks a sender waiting to see the
         // receiver's traffic before resuming the payload.
         let _ = self.send_keepalive(false).await;
+        for frame in drained {
+            if let Err(e) = self.process_offline_frame(frame).await {
+                if self.state.state != State::Finished {
+                    self.cleanup_partial_files();
+                }
+                return Err(e);
+            }
+        }
         Ok(())
     }
 }
@@ -2635,5 +3128,352 @@ mod read_frame_tests {
 
         drop(tx);
         assert!(read_frame_resumable(&mut rx, &mut buf).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn inbound_receiving_files_aborts_on_stall_timeout() {
+        use tokio::net::TcpListener;
+        use tokio::sync::broadcast;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent_peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv, _) = listener.accept().await.unwrap();
+
+        let (tx, _rx) = broadcast::channel(16);
+        let mut ir = super::InboundRequest::new(srv, "stall-test".into(), tx);
+        ir.state.state = crate::hdl::State::ReceivingFiles;
+        ir.receive_stall_timeout = std::time::Duration::from_millis(120);
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), ir.handle())
+            .await
+            .expect("stalled ReceivingFiles must not hang forever");
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("stalled"));
+    }
+
+    #[tokio::test]
+    async fn inbound_handles_combined_data_and_last_chunk_flag() {
+        use tokio::net::TcpListener;
+        use tokio::sync::broadcast;
+        use crate::location_nearby_connections::{
+            offline_frame, payload_transfer_frame::{payload_header, PacketType, PayloadChunk, PayloadHeader},
+            v1_frame, OfflineFrame, PayloadTransferFrame, V1Frame,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv, _) = listener.accept().await.unwrap();
+
+        let tmp_file = std::env::temp_dir().join(format!(
+            "rqs_combined_last_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let file = std::fs::File::create(&tmp_file).unwrap();
+
+        let (tx, _rx) = broadcast::channel(16);
+        let mut ir = super::InboundRequest::new(srv, "combined-last".into(), tx);
+        ir.plaintext_channel = true;
+        ir.state.state = crate::hdl::State::ReceivingFiles;
+        ir.state.transferred_files.insert(
+            777,
+            crate::hdl::info::InternalFileInfo {
+                payload_id: 777,
+                file_url: tmp_file.clone(),
+                bytes_transferred: 0,
+                total_size: 5,
+                file: Some(file),
+            },
+        );
+
+        let frame = OfflineFrame {
+            version: Some(offline_frame::Version::V1.into()),
+            v1: Some(V1Frame {
+                r#type: Some(v1_frame::FrameType::PayloadTransfer.into()),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Data.into()),
+                    payload_header: Some(PayloadHeader {
+                        id: Some(777),
+                        r#type: Some(payload_header::PayloadType::File.into()),
+                        total_size: Some(5),
+                        ..Default::default()
+                    }),
+                    payload_chunk: Some(PayloadChunk {
+                        offset: Some(0),
+                        flags: Some(1), // BOTH non-empty body AND lastChunk flag!
+                        body: Some(b"hello".to_vec()),
+                        index: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+
+        let res = ir.process_offline_frame(frame).await;
+        assert!(res.is_err()); // NotAnError signals normal completion
+        assert_eq!(ir.state.state, crate::hdl::State::Finished);
+        assert_eq!(std::fs::read(&tmp_file).unwrap(), b"hello");
+        drop(ir);
+        assert!(
+            tmp_file.exists(),
+            "completed file must remain on disk after InboundRequest is dropped"
+        );
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[tokio::test]
+    async fn inbound_cleans_up_partial_file_on_stall_timeout() {
+        use std::io::Write;
+        use tokio::net::TcpListener;
+        use tokio::sync::broadcast;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent_peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv, _) = listener.accept().await.unwrap();
+
+        let partial_file = std::env::temp_dir().join(format!(
+            "rqs_partial_stall_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let mut f = std::fs::File::create(&partial_file).unwrap();
+        f.write_all(&[0xAB; 512]).unwrap();
+
+        let (tx, _rx) = broadcast::channel(16);
+        let mut ir = super::InboundRequest::new(srv, "stall-cleanup".into(), tx);
+        ir.state.state = crate::hdl::State::ReceivingFiles;
+        ir.receive_stall_timeout = std::time::Duration::from_millis(80);
+        ir.state.transferred_files.insert(
+            901,
+            crate::hdl::info::InternalFileInfo {
+                payload_id: 901,
+                file_url: partial_file.clone(),
+                bytes_transferred: 512,
+                total_size: 100_000,
+                file: Some(f),
+            },
+        );
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), ir.handle())
+            .await
+            .expect("stalled ReceivingFiles must not hang");
+        assert!(res.is_err());
+        assert!(
+            !partial_file.exists(),
+            "incomplete partial file must be removed on stall timeout"
+        );
+        assert!(ir.state.transferred_files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbound_cleans_up_partial_file_on_cancel_and_preserves_completed_and_unopened() {
+        use std::io::Write;
+        use tokio::net::TcpListener;
+        use tokio::sync::broadcast;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv, _) = listener.accept().await.unwrap();
+
+        let completed_file = std::env::temp_dir().join(format!(
+            "rqs_done_keep_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::write(&completed_file, b"complete-file-1").unwrap();
+
+        let partial_file = std::env::temp_dir().join(format!(
+            "rqs_partial_cancel_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let mut f = std::fs::File::create(&partial_file).unwrap();
+        f.write_all(b"half-written").unwrap();
+
+        let unopened_existing = std::env::temp_dir().join(format!(
+            "rqs_unopened_keep_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::write(&unopened_existing, b"must-not-delete").unwrap();
+
+        let (tx, _rx) = broadcast::channel(16);
+        let mut ir = super::InboundRequest::new(srv, "cancel-cleanup".into(), tx.clone());
+        ir.plaintext_channel = true;
+        ir.state.state = crate::hdl::State::ReceivingFiles;
+        ir.state.transferred_files.insert(
+            902,
+            crate::hdl::info::InternalFileInfo {
+                payload_id: 902,
+                file_url: partial_file.clone(),
+                bytes_transferred: 12,
+                total_size: 50_000,
+                file: Some(f),
+            },
+        );
+        ir.state.transferred_files.insert(
+            903,
+            crate::hdl::info::InternalFileInfo {
+                payload_id: 903,
+                file_url: unopened_existing.clone(),
+                bytes_transferred: 0,
+                total_size: 1000,
+                file: None,
+            },
+        );
+
+        let _ = tx.send(crate::channel::ChannelMessage {
+            id: "cancel-cleanup".into(),
+            direction: crate::channel::ChannelDirection::FrontToLib,
+            action: Some(crate::channel::ChannelAction::CancelTransfer),
+            ..Default::default()
+        });
+
+        let res = ir.handle().await;
+        assert!(res.is_err());
+        assert_eq!(ir.state.state, crate::hdl::State::Cancelled);
+        assert!(
+            !partial_file.exists(),
+            "incomplete partial file must be removed on UI cancel"
+        );
+        assert!(
+            completed_file.exists(),
+            "previously completed file must not be touched"
+        );
+        assert!(
+            unopened_existing.exists(),
+            "file entry with file=None (never created by session) must not be deleted"
+        );
+
+        let _ = std::fs::remove_file(&completed_file);
+        let _ = std::fs::remove_file(&unopened_existing);
+    }
+
+    #[tokio::test]
+    async fn inbound_cleans_up_partial_file_on_control_cancel_disconnect_and_drop() {
+        use tokio::net::TcpListener;
+        use tokio::sync::broadcast;
+
+        use crate::location_nearby_connections::payload_transfer_frame::control_message::EventType as CtrlEvent;
+        use crate::location_nearby_connections::payload_transfer_frame::{ControlMessage, PacketType};
+        use crate::location_nearby_connections::{
+            offline_frame, v1_frame, DisconnectionFrame, OfflineFrame, PayloadTransferFrame, V1Frame,
+        };
+
+        // 1. Peer PAYLOAD_CANCELED control frame
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _peer1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv1, _) = listener.accept().await.unwrap();
+
+        let p1 = std::env::temp_dir().join(format!(
+            "rqs_partial_ctrl_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let f1 = std::fs::File::create(&p1).unwrap();
+        let (tx1, _rx1) = broadcast::channel(16);
+        let mut ir1 = super::InboundRequest::new(srv1, "ctrl-cancel".into(), tx1);
+        ir1.plaintext_channel = true;
+        ir1.state.state = crate::hdl::State::ReceivingFiles;
+        ir1.state.transferred_files.insert(
+            1,
+            crate::hdl::info::InternalFileInfo {
+                payload_id: 1,
+                file_url: p1.clone(),
+                bytes_transferred: 0,
+                total_size: 4096,
+                file: Some(f1),
+            },
+        );
+
+        let ctrl_cancel = OfflineFrame {
+            version: Some(offline_frame::Version::V1.into()),
+            v1: Some(V1Frame {
+                r#type: Some(v1_frame::FrameType::PayloadTransfer.into()),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Control.into()),
+                    control_message: Some(ControlMessage {
+                        event: Some(CtrlEvent::PayloadCanceled.into()),
+                        offset: Some(0),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let res1 = ir1.process_offline_frame(ctrl_cancel).await;
+        assert!(res1.is_err());
+        assert_eq!(ir1.state.state, crate::hdl::State::Cancelled);
+        assert!(!p1.exists(), "partial file must be removed on PAYLOAD_CANCELED");
+
+        // 2. Peer DISCONNECTION frame mid-file
+        let _peer2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv2, _) = listener.accept().await.unwrap();
+        let p2 = std::env::temp_dir().join(format!(
+            "rqs_partial_disc_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let f2 = std::fs::File::create(&p2).unwrap();
+        let (tx2, _rx2) = broadcast::channel(16);
+        let mut ir2 = super::InboundRequest::new(srv2, "disc-clean".into(), tx2);
+        ir2.plaintext_channel = true;
+        ir2.state.state = crate::hdl::State::ReceivingFiles;
+        ir2.state.transferred_files.insert(
+            2,
+            crate::hdl::info::InternalFileInfo {
+                payload_id: 2,
+                file_url: p2.clone(),
+                bytes_transferred: 0,
+                total_size: 4096,
+                file: Some(f2),
+            },
+        );
+        let disc = OfflineFrame {
+            version: Some(offline_frame::Version::V1.into()),
+            v1: Some(V1Frame {
+                r#type: Some(v1_frame::FrameType::Disconnection.into()),
+                disconnection: Some(DisconnectionFrame::default()),
+                ..Default::default()
+            }),
+        };
+        let res2 = ir2.process_offline_frame(disc).await;
+        assert!(res2.is_err());
+        assert!(!p2.exists(), "partial file must be removed on DISCONNECTION");
+
+        // 3. Drop while still ReceivingFiles after accept_transfer created the file
+        let _peer3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv3, _) = listener.accept().await.unwrap();
+        let p3 = std::env::temp_dir().join(format!(
+            "rqs_partial_drop_{}_{}.bin",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let (tx3, _rx3) = broadcast::channel(16);
+        {
+            let mut ir3 = super::InboundRequest::new(srv3, "drop-clean".into(), tx3);
+            ir3.plaintext_channel = true;
+            ir3.state.state = crate::hdl::State::WaitingForUserConsent;
+            ir3.state.transferred_files.insert(
+                3,
+                crate::hdl::info::InternalFileInfo {
+                    payload_id: 3,
+                    file_url: p3.clone(),
+                    bytes_transferred: 0,
+                    total_size: 4096,
+                    file: None,
+                },
+            );
+            ir3.accept_transfer().await.unwrap();
+            assert!(p3.exists(), "accept_transfer must have created the file on disk");
+        }
+        assert!(!p3.exists(), "partial file must be removed on Drop");
     }
 }
