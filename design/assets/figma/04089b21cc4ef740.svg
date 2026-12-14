@@ -1,0 +1,11 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="70" height="70" viewBox="0 0 70 70" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Indicatore di trasferimento">
+<circle id="Traccia caricamento" cx="35" cy="35" r="27" stroke-width="4" stroke="#E0E0E0"/>
+<g id="Caricamento">
+<path id="Vector" d="M35 12.6458C40.9287 12.6458 46.6146 15.001 50.8068 19.1932C54.999 23.3854 57.3542 29.0713 57.3542 35" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" stroke="#171717"/>
+</g>
+<g id="Invio">
+<path id="Vector_2" d="M35 38V26M39 30L35 26L31 30M27 37V42C27 42.5304 27.2107 43.0391 27.5858 43.4142C27.9609 43.7893 28.4696 44 29 44H41C41.5304 44 42.0391 43.7893 42.4142 43.4142C42.7893 43.0391 43 42.5304 43 42V37" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke="#171717"/>
+</g>
+</g>
+</svg>

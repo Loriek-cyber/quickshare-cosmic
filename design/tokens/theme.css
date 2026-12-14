@@ -1,0 +1,138 @@
+/* QuickShare Figma Design System Tokens
+ * Extracted from Figma file: 18DJNbn3ubTdGAQWviSOuR (Quickshare)
+ * Supports Chiaro (Light) and Scuro (Dark) themes.
+ */
+
+:root,
+[data-theme='light'] {
+  --qs-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+
+  /* Window & Surfaces */
+  --qs-bg-window: #ffffff;
+  --qs-bg-titlebar: #fafafa;
+  --qs-bg-sidebar: #f5f5f5;
+  --qs-bg-surface: #fafafa;
+  --qs-bg-surface-elevated: #ffffff;
+  --qs-bg-control: #eeeeee;
+  --qs-bg-control-active: #ffffff;
+  --qs-bg-nav-active: #e5e5e5;
+  --qs-bg-icon-badge: #eeeeee;
+  --qs-bg-icon-badge-active: #1c1c1c;
+  --qs-bg-input: #f9f9f9;
+  --qs-bg-scrim: rgba(0, 0, 0, 0.34);
+
+  /* Borders & Dividers */
+  --qs-border: #dedede;
+  --qs-border-subtle: #dbdbdb;
+  --qs-border-strong: #3a3a3a;
+  --qs-border-input: #737373;
+  --qs-border-ghost: #d6d6d6;
+
+  /* Text */
+  --qs-text-primary: #171717;
+  --qs-text-secondary: #565656;
+  --qs-text-muted: #575757;
+  --qs-text-subtle: #4f4f4f;
+  --qs-text-ghost: #525252;
+
+  /* Buttons */
+  --qs-btn-primary-bg: #1c1c1c;
+  --qs-btn-primary-text: #ffffff;
+  --qs-btn-primary-hover: #2c2c2c;
+  --qs-btn-disabled-bg: #737373;
+  --qs-btn-disabled-text: #ffffff;
+  --qs-btn-secondary-bg: #ffffff;
+  --qs-btn-secondary-hover: #f5f5f5;
+  --qs-btn-secondary-text: #171717;
+  --qs-btn-modal-cancel-bg: #fafafa;
+
+  /* Progress & Status */
+  --qs-progress-track: #e0e0e0;
+  --qs-progress-fill: #1c1c1c;
+
+  /* Shadows */
+  --qs-shadow-toast: 0 2px 6px 0 rgba(0, 0, 0, 0.09);
+  --qs-shadow-modal: 0 14px 16px 0 rgba(0, 0, 0, 0.22);
+  --qs-shadow-dialog: 0 5px 18px 0 rgba(0, 0, 0, 0.14);
+
+  /* Radii */
+  --qs-radius-window: 22px;
+  --qs-radius-card: 17px;
+  --qs-radius-modal: 17px;
+  --qs-radius-dialog: 14px;
+  --qs-radius-panel: 13px;
+  --qs-radius-group: 12px;
+  --qs-radius-list: 11px;
+  --qs-radius-btn: 10px;
+  --qs-radius-nav: 9px;
+  --qs-radius-sm: 8px;
+  --qs-radius-xs: 7px;
+  --qs-radius-badge: 6px;
+}
+
+[data-theme='dark'] {
+  /* Window & Surfaces */
+  --qs-bg-window: #101010;
+  --qs-bg-titlebar: #181818;
+  --qs-bg-sidebar: #141414;
+  --qs-bg-surface: #181818;
+  --qs-bg-surface-elevated: #1c1c1c;
+  --qs-bg-control: #232323;
+  --qs-bg-control-active: #393939;
+  --qs-bg-nav-active: #363636;
+  --qs-bg-icon-badge: #242424;
+  --qs-bg-icon-badge-active: #f2f2f2;
+  --qs-bg-input: #121212;
+  --qs-bg-scrim: rgba(0, 0, 0, 0.6);
+
+  /* Borders & Dividers */
+  --qs-border: #353535;
+  --qs-border-subtle: #4d4d4d;
+  --qs-border-strong: #b0b0b0;
+  --qs-border-input: #8c8c8c;
+  --qs-border-ghost: #414141;
+
+  /* Text */
+  --qs-text-primary: #f5f5f5;
+  --qs-text-secondary: #acacac;
+  --qs-text-muted: #ababab;
+  --qs-text-subtle: #b1b1b1;
+  --qs-text-ghost: #b0b0b0;
+
+  /* Buttons */
+  --qs-btn-primary-bg: #f2f2f2;
+  --qs-btn-primary-text: #171717;
+  --qs-btn-primary-hover: #ffffff;
+  --qs-btn-disabled-bg: #b5b5b5;
+  --qs-btn-disabled-text: #171717;
+  --qs-btn-secondary-bg: #1c1c1c;
+  --qs-btn-secondary-hover: #242424;
+  --qs-btn-secondary-text: #f5f5f5;
+  --qs-btn-modal-cancel-bg: #242424;
+
+  /* Progress & Status */
+  --qs-progress-track: #3e3e3e;
+  --qs-progress-fill: #f2f2f2;
+
+  /* Shadows */
+  --qs-shadow-toast: 0 2px 6px 0 rgba(0, 0, 0, 0.29);
+  --qs-shadow-modal: 0 14px 16px 0 rgba(0, 0, 0, 0.6);
+  --qs-shadow-dialog: 0 5px 18px 0 rgba(0, 0, 0, 0.34);
+}
+
+.qs-window-shell {
+  font-family: var(--qs-font-sans);
+  background-color: var(--qs-bg-window);
+  color: var(--qs-text-primary);
+  border: 1px solid var(--qs-border);
+  border-radius: var(--qs-radius-window);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.qs-window-shell *,
+.qs-window-shell *::before,
+.qs-window-shell *::after {
+  box-sizing: border-box;
+}
