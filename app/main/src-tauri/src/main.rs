@@ -75,6 +75,7 @@ async fn main() -> Result<(), anyhow::Error> {
             cmds::copy_received_files,
             cmds::read_clipboard_for_send,
             cmds::bluetooth_status,
+            cmds::get_file_preview,
         ])
         .setup(|app| {
             // Setting up logging inside file for the app

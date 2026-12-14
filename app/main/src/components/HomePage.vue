@@ -1,11 +1,12 @@
 <template>
-	<div class="flex flex-col w-full h-full c-window max-w-full max-h-full overflow-hidden border c-border">
+	<div class="qs-app-shell" :data-theme="resolvedTheme">
 		<ToastNotification />
+
 		<SettingsModal
 			:vm="vm"
-			:themes="themes"
-			:active-theme="activeTheme"
-			:themes-dir="themesDir"
+			:resolved-theme="resolvedTheme"
+			:theme-preference="themePreference"
+			:device-name="displayDeviceName"
 			:trusted-devices="trustedDevices"
 			:uri-behavior="uriBehavior"
 			:auto-copy-text="autoCopyText"
@@ -13,9 +14,8 @@
 			:auto-copy-max-mb="autoCopyMaxMb"
 			:auto-clear-minutes="autoClearMinutes"
 			@close="settingsOpen = false"
-			@select-theme="selectTheme"
-			@reload-themes="loadThemes"
-			@open-themes-dir="openThemesDir"
+			@open-rename="renameModalOpen = true"
+			@set-theme-preference="setThemePreference"
 			@add-trusted-device="addTrustedDevice"
 			@remove-trusted-device="removeTrustedDevice"
 			@set-uri-behavior="setUriBehavior"
@@ -24,162 +24,182 @@
 			@set-auto-copy-max-mb="setAutoCopyMaxMb"
 			@set-auto-clear-minutes="setAutoClearMinutes" />
 
-		<Heading
-			:vm="vm"
+		<WindowBar
+			mode="home"
+			:theme="resolvedTheme"
+			:device-name="displayDeviceName"
+			:show-rename-hint="homeStage !== 'idle'"
+			:visibility="uiVisibility"
+			:receive-notification="receiveNotification"
+			@mousedown="startWindowDrag"
+			@update:visibility="onUiVisibilityChange"
 			@open-settings="settingsOpen = true"
-			@invert-visibility="invertVisibility(vm)"
-			@change-visibility="(v: Visibility) => setVisibility(vm, v)" />
+			@open-rename="renameModalOpen = true"
+			@dismiss-notification="dismissReceiveNotification"
+			@close="closeWindow"
+			@minimize="minimizeWindow"
+			@maximize="maximizeWindow" />
 
-		<main class="flex-1 flex flex-col w-full max-w-full min-w-0 min-h-0 p-5 overflow-y-auto">
-			<ContentStatus
-				:vm="vm"
-				@outbound-payload="(el: OutboundPayload) => outboundPayload = el"
-				@discovery-running="discoveryRunning = true"
-				@clear-sending="clearSending(vm)" />
+		<div class="qs-home-body">
+			<ReceivedFilesSidebar
+				:files="receivedSidebarFiles"
+				:theme="resolvedTheme"
+				@select-file="onSelectReceivedFile" />
 
-			<div
-				v-for="item in displayedItems"
-				:key="item.id"
-				class="w-full rounded-2xl flex flex-row gap-4 p-4 mb-3 c-card transition duration-150"
-				:class="{'cursor-pointer': item.endpoint}"
-				@click="item.endpoint && sendInfo(vm, item.id)">
-				<ItemSide :item="item" />
+			<main class="qs-home-main" :class="{ 'is-idle': homeStage === 'idle' && inboundActiveRequests.length === 0 }">
+				<!-- Incoming / Active Inbound Requests (consent, receiving, errors) -->
+				<div v-if="inboundActiveRequests.length > 0" class="qs-inbound-stack">
+					<div
+						v-for="item in inboundActiveRequests"
+						:key="item.id"
+						class="qs-inbound-card">
+						<div class="qs-inbound-card__top">
+							<div class="qs-inbound-card__copy">
+								<span class="qs-inbound-card__title">{{ item.name }}</span>
+								<span v-if="item.state === 'WaitingForUserConsent'" class="qs-inbound-card__sub">
+									Vuole condividere {{ item.files?.join(', ') ?? item.text_description ?? 'alcuni file' }}
+								</span>
+								<span v-else-if="item.state === 'ReceivingFiles'" class="qs-inbound-card__sub">
+									Ricezione in corso… {{ item.files?.join(', ') ?? '' }}
+								</span>
+								<span v-else-if="item.state === 'Cancelled'" class="qs-inbound-card__sub">
+									Trasferimento annullato
+								</span>
+								<span v-else-if="item.state === 'Rejected'" class="qs-inbound-card__sub">
+									Trasferimento rifiutato
+								</span>
+								<span v-else-if="item.state === 'Disconnected'" class="qs-inbound-card__sub">
+									Disconnessione imprevista
+								</span>
+							</div>
 
-				<div class="flex-1 flex flex-col text-sm min-w-0" :class="{'justify-center': item.state === undefined}">
-					<div class="flex items-center gap-1.5 min-w-0">
-						<h4 class="text-sm font-semibold truncate">
-							{{ item.name }}
-						</h4>
-						<span
-							v-if="item.isBle"
-							class="px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0 border c-border"
-							style="background-color: var(--c-elevated-bg); color: var(--c-fg-muted);">
-							Bluetooth
-						</span>
-						<span
-							v-else-if="item.endpoint"
-							class="px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0 border c-border"
-							style="background-color: var(--c-elevated-bg); color: var(--c-fg-muted);">
-							Wi-Fi
-						</span>
-					</div>
+							<div v-if="item.state === 'WaitingForUserConsent'" class="qs-inbound-actions">
+								<button
+									v-if="!isTrusted(item.name)"
+									type="button"
+									class="qs-action-btn"
+									@click="trustAndAccept(item.id, item.name)">
+									Fidati sempre
+								</button>
+								<button
+									type="button"
+									class="qs-action-btn"
+									@click="sendCmd(vm, item.id, 'RejectTransfer')">
+									Rifiuta
+								</button>
+								<button
+									type="button"
+									class="qs-action-btn qs-action-btn--primary"
+									@click="sendCmd(vm, item.id, 'AcceptTransfer')">
+									Accetta
+								</button>
+							</div>
 
-					<div v-if="item.state === 'WaitingForUserConsent'" class="flex-1 flex flex-col justify-between">
-						<p class="mt-1.5 text-xs c-muted">
-							Vuole condividere {{ item.files?.join(', ') ?? item.text_description ?? 'alcuni file' }}
-						</p>
-						<div class="flex flex-row justify-end gap-2 mt-3">
-							<button
-								v-if="!isTrusted(item.name)"
-								type="button"
-								class="btn btn-ghost active:scale-95"
-								@click.stop="trustAndAccept(item.id, item.name)">
-								Fidati sempre
-							</button>
-							<button
-								type="button"
-								class="btn active:scale-95"
-								@click.stop="sendCmd(vm, item.id, 'RejectTransfer')">
-								Rifiuta
-							</button>
-							<button
-								type="button"
-								class="btn btn-primary active:scale-95"
-								@click.stop="sendCmd(vm, item.id, 'AcceptTransfer')">
-								Accetta
-							</button>
-						</div>
-					</div>
+							<div v-else-if="item.state === 'ReceivingFiles'" class="qs-inbound-actions">
+								<button
+									type="button"
+									class="qs-action-btn"
+									@click="sendCmd(vm, item.id, 'CancelTransfer')">
+									Annulla
+								</button>
+							</div>
 
-					<div v-else-if="['SentUkeyClientInit', 'SentIntroduction', 'SendingFiles', 'ReceivingFiles'].includes(item.state ?? 'Initial')">
-						<p class="mt-1 text-xs c-muted">
-							{{
-								item.state === 'SentUkeyClientInit'
-									? 'Connessione in corso…'
-									: ['SentIntroduction', 'SendingFiles'].includes(item.state ?? 'Initial')
-										? 'Invio in corso…'
-										: 'Ricezione in corso…'
-							}}
-						</p>
-						<p v-for="f in item.files ?? []" :key="f" class="text-xs truncate mt-0.5">
-							{{ f }}
-						</p>
-						<div class="flex flex-row justify-end mt-2.5">
-							<button
-								type="button"
-								class="btn btn-danger active:scale-95"
-								@click.stop="sendCmd(vm, item.id, 'CancelTransfer')">
-								Annulla
-							</button>
-						</div>
-					</div>
-
-					<div v-else-if="item.state === 'Finished'">
-						<p class="mt-1 text-xs font-medium" style="color: var(--c-success);">
-							{{ item.rtype === 'Outbound' ? 'Inviato' : 'Ricevuto' }} <span v-if="item.text_type">testo</span>
-						</p>
-
-						<p v-for="f in item.files ?? []" :key="f" class="text-xs truncate mt-0.5">
-							{{ f }}
-						</p>
-						<p v-if="item.files" class="mt-0.5 text-xs c-muted truncate">
-							{{ item.destination }}
-						</p>
-
-						<p
-							v-if="item.text_type"
-							class="!select-text cursor-text text-xs rounded-lg px-2.5 py-1.5 mt-2 truncate border c-border"
-							style="background-color: var(--c-view-bg);">
-							{{ item.text_payload }}
-						</p>
-
-						<div class="flex flex-row justify-end gap-2 mt-2.5">
-							<button
-								v-if="item.destination || (item.text_type === 'Url' && item.text_payload)"
-								type="button"
-								class="btn btn-primary active:scale-95"
-								@click.stop="openUrl(item.destination ?? item.text_payload!)">
-								Apri
-							</button>
-							<button
-								v-if="item.text_type && item.text_payload"
-								type="button"
-								class="btn active:scale-95"
-								@click.stop="writeToClipboard(item.text_payload)">
-								Copia
-							</button>
-							<button
-								type="button"
-								class="btn active:scale-95"
-								@click.stop="removeRequest(vm, item.id)">
-								Pulisci
-							</button>
-						</div>
-					</div>
-
-					<div v-else-if="item.state === 'Cancelled'">
-						<p class="mt-1 text-xs" style="color: var(--c-warning);">Trasferimento annullato</p>
-						<div class="flex flex-row justify-end mt-2.5">
-							<button type="button" class="btn active:scale-95" @click.stop="removeRequest(vm, item.id)">Pulisci</button>
-						</div>
-					</div>
-
-					<div v-else-if="item.state === 'Rejected'">
-						<p class="mt-1 text-xs" style="color: var(--c-error);">Trasferimento rifiutato</p>
-						<div class="flex flex-row justify-end mt-2.5">
-							<button type="button" class="btn active:scale-95" @click.stop="removeRequest(vm, item.id)">Pulisci</button>
-						</div>
-					</div>
-
-					<div v-else-if="item.state === 'Disconnected'">
-						<p class="mt-1 text-xs" style="color: var(--c-error);">Disconnessione imprevista</p>
-						<div class="flex flex-row justify-end mt-2.5">
-							<button type="button" class="btn active:scale-95" @click.stop="removeRequest(vm, item.id)">Pulisci</button>
+							<div v-else class="qs-inbound-actions">
+								<button
+									type="button"
+									class="qs-action-btn"
+									@click="removeRequest(vm, item.id)">
+									Pulisci
+								</button>
+							</div>
 						</div>
 					</div>
 				</div>
-			</div>
-		</main>
+
+				<header v-if="headerCopy" class="qs-home-header">
+					<h1 class="qs-home-header__title">{{ headerCopy.title }}</h1>
+					<p class="qs-home-header__subtitle">{{ headerCopy.subtitle }}</p>
+				</header>
+
+				<!-- Stage 1: Idle DropZone -->
+				<DropZoneCard
+					v-if="homeStage === 'idle'"
+					:theme="resolvedTheme"
+					@select-files="openFilePicker(false)"
+					@drop-files="openFilePicker(false)" />
+
+				<!-- Stage 2: Single File Queued -->
+				<SingleFileCard
+					v-else-if="homeStage === 'single-file' && queuedFileModels[0]"
+					:file="queuedFileModels[0]"
+					:theme="resolvedTheme"
+					@remove-file="clearSending(vm)"
+					@add-file="openFilePicker(true)" />
+
+				<!-- Stage 3: Multiple Files Queued -->
+				<FileQueueCard
+					v-else-if="homeStage === 'queue'"
+					:files="queuedFileModels"
+					:theme="resolvedTheme"
+					:is-demo-queue-full="false"
+					clear-label="Svuota coda"
+					@keep-only-first="clearSending(vm)"
+					@add-more="openFilePicker(true)" />
+
+				<!-- Stage 4: Active Outbound Transfer -->
+				<TransferProgressCard
+					v-else-if="homeStage === 'sending' && activeOutboundRequest"
+					:device-name="activeOutboundRequest.name"
+					:file-count="activeOutboundRequest.files?.length || 1"
+					:total-size-label="outboundSizeLabel(activeOutboundRequest)"
+					:progress="outboundProgressPct(activeOutboundRequest)"
+					:theme="resolvedTheme">
+					<template #actions>
+						<button
+							type="button"
+							class="qs-action-btn"
+							@click="sendCmd(vm, activeOutboundRequest.id, 'CancelTransfer')">
+							Annulla trasferimento
+						</button>
+					</template>
+				</TransferProgressCard>
+
+				<!-- Stage 5: Completed Outbound Transfer -->
+				<TransferSuccessCard
+					v-else-if="homeStage === 'success' && completedOutboundRequest"
+					:device-name="completedOutboundRequest.name"
+					:file-count="completedOutboundRequest.files?.length || 1"
+					:total-size-label="outboundSizeLabel(completedOutboundRequest)"
+					:theme="resolvedTheme"
+					@back-home="finishOutboundSuccess" />
+
+				<!-- Discovered Devices -->
+				<DeviceList
+					v-if="showDeviceSection && discoveredDeviceModels.length > 0"
+					:devices="discoveredDeviceModels"
+					:theme="resolvedTheme"
+					class="qs-home-devices"
+					:class="{ 'qs-home-devices--idle': homeStage === 'idle' }"
+					@select-device="onSelectDevice" />
+
+				<div
+					v-else-if="showDeviceSection && discoveryRunning"
+					class="qs-discovery-hint"
+					:class="{ 'qs-home-devices--idle': homeStage === 'idle' }">
+					<span class="qs-discovery-hint__label">DISPOSITIVI TROVATI</span>
+					<div class="qs-discovery-hint__card">
+						Ricerca dispositivi vicini su Wi-Fi e Bluetooth…
+					</div>
+				</div>
+			</main>
+		</div>
+
+		<RenameDeviceModal
+			v-if="renameModalOpen"
+			:model-value="displayDeviceName"
+			:theme="resolvedTheme"
+			@save="saveCustomDeviceName"
+			@cancel="renameModalOpen = false" />
 	</div>
 </template>
 
@@ -201,14 +221,32 @@ import { EndpointInfo } from '@martichou/core_lib/bindings/EndpointInfo';
 import { OutboundPayload } from '@martichou/core_lib/bindings/OutboundPayload';
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 
+import DeviceList from '@design/components/DeviceList.vue';
+import DropZoneCard from '@design/components/DropZoneCard.vue';
+import FileQueueCard from '@design/components/FileQueueCard.vue';
+import ReceivedFilesSidebar from '@design/components/ReceivedFilesSidebar.vue';
+import RenameDeviceModal from '@design/components/RenameDeviceModal.vue';
+import SingleFileCard from '@design/components/SingleFileCard.vue';
+import TransferProgressCard from '@design/components/TransferProgressCard.vue';
+import TransferSuccessCard from '@design/components/TransferSuccessCard.vue';
+import WindowBar from '@design/components/WindowBar.vue';
+import type {
+	DiscoveredDevice,
+	FileCategory,
+	HomeStage,
+	QueuedFile,
+	ReceivedFile,
+	ReceiveNotification,
+	ResolvedTheme,
+	ThemePreference,
+	VisibilityMode,
+} from '@design/types/design';
+
 import { ToastNotification, ToDelete, stateToDisplay, autostartKey, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
+import SettingsModal from '../composables/SettingsModal.vue';
 
-import SettingsModal, { ThemeDef } from '../composables/SettingsModal.vue';
-import Heading from '../composables/Heading.vue';
-import ContentStatus from '../composables/ContentStatus.vue';
-import ItemSide from '../composables/ItemSide.vue';
-
-const THEME_KEY = 'cosmic_theme';
+const THEME_PREF_KEY = 'ui_theme_preference';
+const DEVICE_DISPLAY_NAME_KEY = 'device_display_name';
 const TRUSTED_KEY = 'trusted_devices';
 const URI_BEHAVIOR_KEY = 'uri_behavior';
 const AUTO_COPY_TEXT_KEY = 'auto_copy_text';
@@ -216,15 +254,66 @@ const AUTO_COPY_FILES_KEY = 'auto_copy_files';
 const AUTO_COPY_MAX_MB_KEY = 'auto_copy_max_mb';
 const AUTO_CLEAR_MINUTES_KEY = 'auto_clear_minutes';
 
+interface ReceivedHistoryEntry extends ReceivedFile {
+	destination?: string;
+	filePath?: string;
+	textPayload?: string;
+	textType?: string;
+}
+
+function classifyFile(fileName: string): FileCategory {
+	const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
+	if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'svg', 'bmp'].includes(ext)) return 'image';
+	if (ext === 'pdf') return 'pdf';
+	if (['zip', 'tar', 'gz', '7z', 'rar', 'xz'].includes(ext)) return 'archive';
+	if (['mov', 'mp4', 'mkv', 'webm', 'avi'].includes(ext)) return 'video';
+	return 'other';
+}
+
+function describeExtension(ext: string): string {
+	switch (ext) {
+		case 'PDF':
+			return 'Documento PDF';
+		case 'JPG':
+		case 'JPEG':
+		case 'PNG':
+		case 'WEBP':
+			return 'Immagine';
+		case 'MOV':
+		case 'MP4':
+		case 'MKV':
+			return 'Video';
+		case 'ZIP':
+		case 'TAR':
+		case '7Z':
+			return 'Archivio';
+		default:
+			return ext ? `File ${ext}` : 'File';
+	}
+}
+
+function formatBytes(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes <= 0) return '';
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+}
+
 export default {
 	name: 'HomePage',
 
 	components: {
 		ToastNotification,
 		SettingsModal,
-		Heading,
-		ContentStatus,
-		ItemSide
+		WindowBar,
+		ReceivedFilesSidebar,
+		DropZoneCard,
+		SingleFileCard,
+		FileQueueCard,
+		TransferProgressCard,
+		TransferSuccessCard,
+		DeviceList,
+		RenameDeviceModal,
 	},
 
 	async setup() {
@@ -241,7 +330,7 @@ export default {
 			enable,
 			disable,
 			dialogOpen,
-			...utils
+			...utils,
 		};
 	},
 
@@ -258,6 +347,8 @@ export default {
 
 			// eslint-disable-next-line no-undef
 			cleanupInterval: opt<NodeJS.Timeout>(),
+			// eslint-disable-next-line no-undef
+			receiveToastTimer: opt<NodeJS.Timeout>(),
 			unlisten: Array<UnlistenFn>(),
 			handledFinished: new Set<string>(),
 			autoAcceptedIds: new Set<string>(),
@@ -270,13 +361,21 @@ export default {
 			visibility: ref<Visibility>('Visible'),
 			downloadPath: ref<string | undefined>(),
 			hostname: ref<string>(),
+			customDeviceName: ref<string>(''),
 			settingsOpen: ref<boolean>(false),
+			renameModalOpen: ref<boolean>(false),
 			new_version: opt<string>(),
 
-			// Themes, Trusted Devices, URI & Clipboard, Auto-clear
-			themes: ref<ThemeDef[]>([]),
-			activeTheme: ref<string>('cosmic-dark'),
-			themesDir: ref<string>('~/.config/rquickshare/themes'),
+			// Design theme, received history & toast
+			themePreference: ref<ThemePreference>('system'),
+			systemPrefersDark: ref<boolean>(
+				typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
+			),
+			receivedHistory: ref<ReceivedHistoryEntry[]>([]),
+			receiveNotification: ref<ReceiveNotification | null>(null),
+			filePreviews: ref<Record<string, string>>({}),
+
+			// Preferences
 			trustedDevices: ref<string[]>([]),
 			uriBehavior: ref<'ask' | 'copy' | 'open'>('ask'),
 			autoCopyText: ref<boolean>(true),
@@ -288,12 +387,18 @@ export default {
 
 	mounted: function () {
 		nextTick(async () => {
+			if (typeof window !== 'undefined') {
+				const mq = window.matchMedia('(prefers-color-scheme: dark)');
+				this.systemPrefersDark = mq.matches;
+				mq.addEventListener?.('change', (ev) => {
+					this.systemPrefersDark = ev.matches;
+				});
+			}
+
 			this.hostname = await invoke('get_hostname');
 			this.version = await getVersion();
 
 			await this.loadUserPreferences();
-			await this.loadThemes();
-
 			await this.getVisibility(this);
 
 			if (!(await this.store.has(autostartKey))) {
@@ -320,7 +425,7 @@ export default {
 					if (cm.state === 'Disconnected') {
 						this.toDelete.push({
 							id: cm.id,
-							triggered: new Date().getTime()
+							triggered: new Date().getTime(),
 						});
 					}
 
@@ -385,13 +490,63 @@ export default {
 						}
 					}
 
-					// Automatic URI / text / file clipboard handling on inbound Finished
+					// Automatic URI / text / file clipboard handling & sidebar history on inbound Finished
 					if (merged.state === 'Finished' && merged.rtype !== 'Outbound' && !this.handledFinished.has(merged.id)) {
 						this.handledFinished.add(merged.id);
-						const textType = merged.meta?.text_type;
-						const textPayload = merged.meta?.text_payload;
-						const files = merged.meta?.files;
-						const destination = merged.meta?.destination;
+						const sender = merged.meta?.source?.name ?? 'Dispositivo vicino';
+						const textType = merged.meta?.text_type ?? undefined;
+						const textPayload = merged.meta?.text_payload ?? undefined;
+						const files = merged.meta?.files ?? undefined;
+						const destination = merged.meta?.destination ?? undefined;
+						const totalBytes = Number(merged.meta?.total_bytes ?? 0);
+
+						const primaryName =
+							files && files.length > 0
+								? files[0].split('/').pop() ?? files[0]
+								: textPayload
+									? textPayload.slice(0, 36)
+									: 'File ricevuto';
+
+						const category: FileCategory =
+							files && files.length > 0 ? classifyFile(primaryName) : 'other';
+
+						let resolvedFilePath: string | undefined;
+						if (files && files.length > 0) {
+							const firstFile = files[0];
+							if (firstFile.startsWith('/')) {
+								resolvedFilePath = firstFile;
+							} else if (destination) {
+								resolvedFilePath = destination.endsWith(`/${firstFile}`)
+									? destination
+									: `${destination.replace(/\/+$/, '')}/${firstFile}`;
+							}
+						}
+
+						this.receivedHistory = [
+							{
+								id: `${merged.id}-${Date.now()}`,
+								name: primaryName,
+								sender,
+								size: formatBytes(totalBytes),
+								category,
+								destination,
+								filePath: resolvedFilePath,
+								textPayload,
+								textType,
+							},
+							...this.receivedHistory,
+						].slice(0, 12);
+
+						if (resolvedFilePath) {
+							void this.loadFilePreview(resolvedFilePath);
+						}
+
+						this.showReceiveToast({
+							title: textType ? 'Testo ricevuto' : 'File ricevuto',
+							fileName: primaryName,
+							sender,
+							category,
+						});
 
 						if (textType && textPayload) {
 							if (textType === 'Url') {
@@ -409,7 +564,7 @@ export default {
 								const copied = await invoke<boolean>('copy_received_files', {
 									destination,
 									files,
-									maxMb: this.autoCopyMaxMb
+									maxMb: this.autoCopyMaxMb,
 								});
 								if (copied) {
 									this.toastStore.addToast(`File copiato negli appunti (< ${this.autoCopyMaxMb} MB)`, ToastType.Success);
@@ -440,19 +595,13 @@ export default {
 					const normName = (ei.name ?? '').trim().toLowerCase();
 
 					if (isBle && normName) {
-						// Prefer Wi-Fi LAN: ignore BLE duplicate if this device is already
-						// discovered over Wi-Fi LAN.
 						const hasWifi = this.endpointsInfo.some(
 							(el) =>
 								Boolean(el.ip && el.port && !el.id.startsWith('ble://')) &&
 								(el.name ?? '').trim().toLowerCase() === normName
 						);
-						if (hasWifi) {
-							return;
-						}
+						if (hasWifi) return;
 					} else if (!isBle && normName) {
-						// Wi-Fi LAN endpoint arrived: remove any older BLE-only duplicate
-						// for the same device so the user always sends over Wi-Fi LAN.
 						const bleIdx = this.endpointsInfo.findIndex(
 							(el) =>
 								(!el.ip || !el.port || el.id.startsWith('ble://')) &&
@@ -484,11 +633,7 @@ export default {
 						this.isDragHovering = true;
 					} else if (event.payload.type === 'drop') {
 						this.isDragHovering = false;
-						this.outboundPayload = {
-							Files: event.payload.paths
-						} as OutboundPayload;
-						if (!this.discoveryRunning) await invoke('start_discovery');
-						this.discoveryRunning = true;
+						await this.setQueuedPaths(event.payload.paths, false);
 					} else {
 						this.isDragHovering = false;
 					}
@@ -516,28 +661,274 @@ export default {
 	unmounted: function () {
 		window.removeEventListener('keydown', this.handleKeyDown);
 		this.unlisten.forEach((el) => el());
-		if (this.cleanupInterval) {
-			clearInterval(this.cleanupInterval);
-		}
+		if (this.cleanupInterval) clearInterval(this.cleanupInterval);
+		if (this.receiveToastTimer) clearTimeout(this.receiveToastTimer);
 	},
 
 	computed: {
 		vm() {
 			return this;
 		},
-		displayedIsEmpty(): boolean {
-			return this.displayedItems.length == 0;
+
+		resolvedTheme(): ResolvedTheme {
+			if (this.themePreference === 'system') {
+				return this.systemPrefersDark ? 'dark' : 'light';
+			}
+			return this.themePreference;
 		},
+
+		displayDeviceName(): string {
+			return this.customDeviceName.trim() || this.hostname || 'QuickShare';
+		},
+
+		uiVisibility(): VisibilityMode {
+			return this.visibility === 'Invisible' ? 'hidden' : 'everyone';
+		},
+
 		displayedItems(): Array<DisplayedItem> {
 			return this._displayedItems(this);
-		}
+		},
+
+		displayedIsEmpty(): boolean {
+			return this.displayedItems.length === 0;
+		},
+
+		activeOutboundRequest(): DisplayedItem | undefined {
+			return this.displayedItems.find(
+				(item) =>
+					!item.endpoint &&
+					item.rtype === 'Outbound' &&
+					['SentUkeyClientInit', 'SentIntroduction', 'SendingFiles'].includes(item.state ?? '')
+			);
+		},
+
+		completedOutboundRequest(): DisplayedItem | undefined {
+			return this.displayedItems.find(
+				(item) => !item.endpoint && item.rtype === 'Outbound' && item.state === 'Finished'
+			);
+		},
+
+		inboundActiveRequests(): Array<DisplayedItem> {
+			return this.displayedItems.filter(
+				(item) =>
+					!item.endpoint &&
+					item.id !== this.activeOutboundRequest?.id &&
+					item.id !== this.completedOutboundRequest?.id &&
+					item.state !== 'Finished'
+			);
+		},
+
+		homeStage(): HomeStage {
+			if (this.activeOutboundRequest) return 'sending';
+			if (this.completedOutboundRequest) return 'success';
+			const files = this.outboundPayload?.Files ?? [];
+			if (files.length === 1) return 'single-file';
+			if (files.length > 1) return 'queue';
+			return 'idle';
+		},
+
+		headerCopy(): { title: string; subtitle: string } | null {
+			switch (this.homeStage) {
+				case 'single-file':
+					return {
+						title: 'Invia file',
+						subtitle: 'Seleziona un dispositivo per inviare il file.',
+					};
+				case 'queue':
+					return {
+						title: 'Invia file',
+						subtitle: 'Seleziona un dispositivo per inviare i file in coda.',
+					};
+				case 'sending':
+					return {
+						title: 'Trasferimento file',
+						subtitle: 'Mantieni vicini i dispositivi fino al termine.',
+					};
+				case 'success':
+					return {
+						title: 'Invio completato',
+						subtitle: 'Il trasferimento si è concluso senza errori.',
+					};
+				default:
+					return null;
+			}
+		},
+
+		showDeviceSection(): boolean {
+			return this.homeStage === 'idle' || this.homeStage === 'single-file' || this.homeStage === 'queue';
+		},
+
+		queuedFileModels(): QueuedFile[] {
+			const files = this.outboundPayload?.Files ?? [];
+			return files.map((fullPath, idx) => {
+				const name = fullPath.split('/').pop() ?? fullPath;
+				const rawExt = name.includes('.') ? (name.split('.').pop() ?? '').toUpperCase() : 'FILE';
+				const extension = rawExt.slice(0, 4);
+				return {
+					id: `${idx}-${fullPath}`,
+					name,
+					extension,
+					description: describeExtension(rawExt),
+					size: '',
+					sizeMb: 0,
+					previewUrl: this.filePreviews[fullPath],
+				};
+			});
+		},
+
+		discoveredDeviceModels(): DiscoveredDevice[] {
+			return this.displayedItems
+				.filter((item) => item.endpoint)
+				.map((item) => ({
+					id: item.id,
+					name: item.name,
+					subtitle: item.isBle ? 'Bluetooth · disponibile' : 'Wi-Fi · disponibile',
+					type: item.deviceType === 'Laptop' ? 'laptop' : 'phone',
+				}));
+		},
+
+		receivedSidebarFiles(): ReceivedFile[] {
+			return this.receivedHistory.map((item) => ({
+				...item,
+				previewUrl: item.filePath ? this.filePreviews[item.filePath] : item.previewUrl,
+			}));
+		},
 	},
 
 	methods: {
+		startWindowDrag(e: MouseEvent) {
+			if (e.buttons === 1) {
+				getCurrentWindow().startDragging();
+			}
+		},
+
+		closeWindow() {
+			getCurrentWindow().close();
+		},
+
+		minimizeWindow() {
+			getCurrentWindow().minimize();
+		},
+
+		maximizeWindow() {
+			getCurrentWindow().toggleMaximize();
+		},
+
+		async onUiVisibilityChange(mode: VisibilityMode) {
+			const nextVis: Visibility = mode === 'hidden' ? 'Invisible' : 'Visible';
+			await this.setVisibility(this, nextVis);
+		},
+
+		async loadFilePreview(path: string) {
+			if (!path || this.filePreviews[path]) return;
+			try {
+				const dataUrl = await invoke<string | null>('get_file_preview', { path });
+				if (dataUrl) {
+					this.filePreviews = {
+						...this.filePreviews,
+						[path]: dataUrl,
+					};
+				}
+			} catch (e) {
+				console.warn('Preview generation failed for', path, e);
+			}
+		},
+
+		async setQueuedPaths(paths: string[], append: boolean) {
+			if (!paths || paths.length === 0) return;
+			const existing = append ? (this.outboundPayload?.Files ?? []) : [];
+			const merged = Array.from(new Set([...existing, ...paths]));
+			this.outboundPayload = { Files: merged } as OutboundPayload;
+			merged.forEach((p) => {
+				void this.loadFilePreview(p);
+			});
+			if (!this.discoveryRunning) {
+				await invoke('start_discovery');
+				this.discoveryRunning = true;
+			}
+		},
+
+		async openFilePicker(append: boolean) {
+			const selected = await this.dialogOpen({
+				title: 'Seleziona file da inviare',
+				directory: false,
+				multiple: true,
+			});
+			if (selected === null) return;
+			let paths: string[];
+			if (Array.isArray(selected)) {
+				paths = selected.map((entry: string | { path: string }) =>
+					typeof entry === 'string' ? entry : entry.path
+				);
+			} else {
+				paths = [selected];
+			}
+			await this.setQueuedPaths(paths, append);
+		},
+
+		onSelectDevice(device: DiscoveredDevice) {
+			if (!this.outboundPayload) return;
+			this.sendInfo(this, device.id);
+		},
+
+		outboundProgressPct(item: DisplayedItem): number {
+			const total = Number(item.total_bytes ?? 0);
+			const ack = Number(item.ack_bytes ?? 0);
+			if (total > 0) {
+				return Math.min(100, Math.max(5, Math.round((ack / total) * 100)));
+			}
+			if (item.state === 'SendingFiles') return 45;
+			if (item.state === 'SentIntroduction') return 20;
+			return 10;
+		},
+
+		outboundSizeLabel(item: DisplayedItem): string {
+			const total = Number(item.total_bytes ?? 0);
+			return formatBytes(total) || 'Quick Share';
+		},
+
+		finishOutboundSuccess() {
+			if (this.completedOutboundRequest) {
+				this.removeRequest(this, this.completedOutboundRequest.id);
+			}
+		},
+
+		showReceiveToast(notif: ReceiveNotification) {
+			this.receiveNotification = notif;
+			if (this.receiveToastTimer) clearTimeout(this.receiveToastTimer);
+			this.receiveToastTimer = setTimeout(() => {
+				this.receiveNotification = null;
+			}, 6000);
+		},
+
+		dismissReceiveNotification() {
+			this.receiveNotification = null;
+			if (this.receiveToastTimer) clearTimeout(this.receiveToastTimer);
+		},
+
+		async onSelectReceivedFile(file: ReceivedFile) {
+			const entry = this.receivedHistory.find((f) => f.id === file.id);
+			if (!entry) return;
+			if (entry.destination) {
+				await this.openUrl(entry.destination);
+			} else if (entry.textType === 'Url' && entry.textPayload) {
+				await this.openUrl(entry.textPayload);
+			} else if (entry.textPayload) {
+				await this.writeToClipboard(entry.textPayload);
+			}
+		},
+
 		async loadUserPreferences() {
 			try {
-				const savedTheme = await this.store.get<string>(THEME_KEY);
-				if (savedTheme) this.activeTheme = savedTheme;
+				const savedThemePref = await this.store.get<ThemePreference>(THEME_PREF_KEY);
+				if (savedThemePref === 'light' || savedThemePref === 'dark' || savedThemePref === 'system') {
+					this.themePreference = savedThemePref;
+				}
+
+				const savedDisplayName = await this.store.get<string>(DEVICE_DISPLAY_NAME_KEY);
+				if (typeof savedDisplayName === 'string' && savedDisplayName.trim()) {
+					this.customDeviceName = savedDisplayName.trim();
+				}
 
 				const savedTrusted = await this.store.get<string[]>(TRUSTED_KEY);
 				if (Array.isArray(savedTrusted)) this.trustedDevices = savedTrusted;
@@ -563,42 +954,18 @@ export default {
 			}
 		},
 
-		async loadThemes() {
-			try {
-				this.themesDir = await invoke<string>('get_themes_dir');
-				const list = await invoke<ThemeDef[]>('list_themes');
-				this.themes = list;
-				const current = list.find((t) => t.id === this.activeTheme) ?? list[0];
-				if (current) {
-					this.activeTheme = current.id;
-					this.applyTheme(current);
-				}
-			} catch (e) {
-				console.error('Error loading XML themes', e);
-			}
-		},
-
-		applyTheme(theme: ThemeDef) {
-			const root = document.documentElement;
-			for (const [key, val] of Object.entries(theme.colors)) {
-				const cssVar = `--c-${key.replace(/_/g, '-')}`;
-				root.style.setProperty(cssVar, val);
-			}
-		},
-
-		async selectTheme(id: string) {
-			const found = this.themes.find((t) => t.id === id);
-			if (!found) return;
-			this.activeTheme = id;
-			this.applyTheme(found);
-			await this.store.set(THEME_KEY, id);
+		async setThemePreference(pref: ThemePreference) {
+			this.themePreference = pref;
+			await this.store.set(THEME_PREF_KEY, pref);
 			await this.store.save();
 		},
 
-		async openThemesDir() {
-			if (this.themesDir) {
-				await this.openUrl(this.themesDir);
-			}
+		async saveCustomDeviceName(newName: string) {
+			this.customDeviceName = newName.trim();
+			this.renameModalOpen = false;
+			await this.store.set(DEVICE_DISPLAY_NAME_KEY, this.customDeviceName);
+			await this.store.save();
+			this.toastStore.addToast(`Nome dispositivo aggiornato: ${this.customDeviceName}`, ToastType.Success);
 		},
 
 		isTrusted(name: string): boolean {
@@ -658,7 +1025,7 @@ export default {
 
 		async handleKeyDown(e: KeyboardEvent) {
 			if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v') return;
-			if (this.settingsOpen) return;
+			if (this.settingsOpen || this.renameModalOpen) return;
 			const tag = (document.activeElement?.tagName ?? '').toLowerCase();
 			if (tag === 'input' || tag === 'textarea') return;
 
@@ -669,9 +1036,7 @@ export default {
 					this.toastStore.addToast('Nessun file o contenuto negli appunti', ToastType.Info);
 					return;
 				}
-				this.outboundPayload = { Files: paths } as OutboundPayload;
-				if (!this.discoveryRunning) await invoke('start_discovery');
-				this.discoveryRunning = true;
+				await this.setQueuedPaths(paths, false);
 				this.toastStore.addToast(
 					paths.length === 1
 						? `Pronto a inviare: ${paths[0].split('/').pop()}`
@@ -705,3 +1070,155 @@ export default {
 	},
 };
 </script>
+
+<style scoped>
+.qs-app-shell {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	height: 100%;
+	background-color: var(--qs-bg-window);
+	color: var(--qs-text-primary);
+	font-family: var(--qs-font-sans);
+	border: 1px solid var(--qs-border);
+	overflow: hidden;
+}
+
+.qs-home-body {
+	display: flex;
+	flex: 1;
+	min-height: 0;
+}
+
+.qs-home-main {
+	flex: 1;
+	min-width: 0;
+	min-height: 0;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	padding: 23px 32px 32px;
+}
+
+.qs-home-main.is-idle {
+	padding-top: 65px;
+}
+
+.qs-home-header {
+	margin-bottom: 12px;
+}
+
+.qs-home-header__title {
+	margin: 0;
+	font-size: 27px;
+	font-weight: 600;
+	line-height: 37px;
+	letter-spacing: -0.6px;
+	color: var(--qs-text-primary);
+}
+
+.qs-home-header__subtitle {
+	margin: 2px 0 0;
+	font-size: 13px;
+	font-weight: 400;
+	line-height: 18px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-home-devices {
+	margin-top: 24px;
+}
+
+.qs-home-devices--idle {
+	margin-top: 72px;
+}
+
+.qs-discovery-hint {
+	margin-top: 24px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.qs-discovery-hint__label {
+	font-size: 10px;
+	font-weight: 700;
+	line-height: 13px;
+	letter-spacing: 1.25px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-discovery-hint__card {
+	padding: 18px 16px;
+	border-radius: var(--qs-radius-panel);
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface);
+	font-size: 13px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-inbound-stack {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	margin-bottom: 16px;
+}
+
+.qs-inbound-card {
+	padding: 14px 16px;
+	border-radius: var(--qs-radius-panel);
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface);
+}
+
+.qs-inbound-card__top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 14px;
+	flex-wrap: wrap;
+}
+
+.qs-inbound-card__copy {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.qs-inbound-card__title {
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--qs-text-primary);
+}
+
+.qs-inbound-card__sub {
+	font-size: 12px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-inbound-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.qs-action-btn {
+	height: 32px;
+	padding: 0 12px;
+	border-radius: var(--qs-radius-sm);
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-btn-secondary-bg);
+	color: var(--qs-btn-secondary-text);
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.qs-action-btn--primary {
+	border-color: transparent;
+	background-color: var(--qs-btn-primary-bg);
+	color: var(--qs-btn-primary-text);
+}
+</style>

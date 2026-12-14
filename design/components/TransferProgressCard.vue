@@ -43,6 +43,10 @@ const clampedProgress = computed(() => Math.min(100, Math.max(0, Math.round(prop
       </div>
       <span class="qs-progress-pct">{{ clampedProgress }}%</span>
     </div>
+
+    <div v-if="$slots.actions" class="qs-transfer-card__actions">
+      <slot name="actions" />
+    </div>
   </section>
 </template>
 
@@ -118,5 +122,9 @@ const clampedProgress = computed(() => Math.min(100, Math.max(0, Math.round(prop
   font-weight: 600;
   line-height: 17px;
   color: var(--qs-text-primary);
+}
+
+.qs-transfer-card__actions {
+  margin-top: 14px;
 }
 </style>

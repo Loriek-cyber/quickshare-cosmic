@@ -1,6 +1,15 @@
 import type { ResolvedTheme } from '../types/design';
 
-const asset = (file: string) => new URL(`./figma/${file}`, import.meta.url).href;
+const figmaSvgs = import.meta.glob<string>('./figma/*.svg', {
+  eager: true,
+  query: '?url',
+  import: 'default',
+});
+
+const asset = (file: string): string => {
+  const key = `./figma/${file}`;
+  return figmaSvgs[key] ?? new URL(key, import.meta.url).href;
+};
 
 export interface ThemeAssets {
   windowClose: string;

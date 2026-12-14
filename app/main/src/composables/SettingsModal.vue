@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { ref, PropType, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
+import { computed, ref, type PropType } from 'vue';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getThemeAssets } from '@design/assets';
+import SettingsSidebar from '@design/components/SettingsSidebar.vue';
+import ThemePreviewCard from '@design/components/ThemePreviewCard.vue';
+import ToggleSwitch from '@design/components/ToggleSwitch.vue';
+import UriHandlerModal from '@design/components/UriHandlerModal.vue';
+import WindowBar from '@design/components/WindowBar.vue';
+import {
+	DEFAULT_URI_RULES,
+	type ResolvedTheme,
+	type SettingsSection,
+	type ThemePreference,
+	type UriRule,
+} from '@design/types/design';
 import { utils } from '../vue_lib';
-import { TauriVM } from '../vue_lib/helper/ParamsHelper';
-
-export interface BluetoothStatus {
-	available: boolean;
-	powered: boolean;
-	adapter_name: string | null;
-	address: string | null;
-	error: string | null;
-}
+import type { TauriVM } from '../vue_lib/helper/ParamsHelper';
 
 export interface ThemeDef {
 	id: string;
@@ -21,409 +26,760 @@ export interface ThemeDef {
 const props = defineProps({
 	vm: {
 		type: Object as PropType<TauriVM>,
-		required: true
+		required: true,
 	},
-	themes: {
-		type: Array as PropType<ThemeDef[]>,
-		required: true
+	resolvedTheme: {
+		type: String as PropType<ResolvedTheme>,
+		required: true,
 	},
-	activeTheme: {
+	themePreference: {
+		type: String as PropType<ThemePreference>,
+		required: true,
+	},
+	deviceName: {
 		type: String,
-		required: true
-	},
-	themesDir: {
-		type: String,
-		required: true
+		required: true,
 	},
 	trustedDevices: {
 		type: Array as PropType<string[]>,
-		required: true
+		required: true,
 	},
 	uriBehavior: {
 		type: String as PropType<'ask' | 'copy' | 'open'>,
-		required: true
+		required: true,
 	},
 	autoCopyText: {
 		type: Boolean,
-		required: true
+		required: true,
 	},
 	autoCopyFiles: {
 		type: Boolean,
-		required: true
+		required: true,
 	},
 	autoCopyMaxMb: {
 		type: Number,
-		required: true
+		required: true,
 	},
 	autoClearMinutes: {
 		type: Number,
-		required: true
+		required: true,
+	},
+});
+
+const emit = defineEmits<{
+	close: [];
+	'open-rename': [];
+	'set-theme-preference': [value: ThemePreference];
+	'add-trusted-device': [name: string];
+	'remove-trusted-device': [name: string];
+	'set-uri-behavior': [mode: 'ask' | 'copy' | 'open'];
+	'set-auto-copy-text': [value: boolean];
+	'set-auto-copy-files': [value: boolean];
+	'set-auto-copy-max-mb': [value: number];
+	'set-auto-clear-minutes': [value: number];
+}>();
+
+const activeSection = ref<SettingsSection>('general');
+const uriModalOpen = ref(false);
+const newDeviceName = ref('');
+const uriRules = ref<UriRule[]>(DEFAULT_URI_RULES.map((r) => ({ ...r, options: [...r.options] })));
+
+const appWindow = getCurrentWindow();
+const assets = computed(() => getThemeAssets(props.resolvedTheme));
+
+const themeLabel = computed(() => {
+	switch (props.themePreference) {
+		case 'dark':
+			return 'Scuro';
+		case 'system':
+			return 'Sistema';
+		default:
+			return 'Chiaro';
 	}
 });
 
-const emit = defineEmits([
-	'close',
-	'selectTheme',
-	'reloadThemes',
-	'openThemesDir',
-	'addTrustedDevice',
-	'removeTrustedDevice',
-	'setUriBehavior',
-	'setAutoCopyText',
-	'setAutoCopyFiles',
-	'setAutoCopyMaxMb',
-	'setAutoClearMinutes'
-]);
+const downloadFolderLabel = computed(() => {
+	const raw = props.vm.downloadPath;
+	if (!raw) return 'Download';
+	const parts = raw.replace(/\/+$/, '').split('/');
+	return parts[parts.length - 1] || raw;
+});
 
-const activeTab = ref<'general' | 'bluetooth' | 'themes' | 'trusted' | 'uri'>('general');
-const newDeviceName = ref('');
+const limitOptions = computed(() => {
+	const base = [5, 10, 25, 50, 100];
+	if (!base.includes(props.autoCopyMaxMb)) {
+		return [...base, props.autoCopyMaxMb].sort((a, b) => a - b);
+	}
+	return base;
+});
 
-// Bluetooth status state
-const btStatus = ref<BluetoothStatus | null>(null);
-
-async function refreshBtStatus() {
-	try {
-		btStatus.value = await invoke<BluetoothStatus>('bluetooth_status');
-	} catch (e) {
-		console.error('bluetooth_status error', e);
+function startDrag(e: MouseEvent) {
+	if (e.buttons === 1) {
+		appWindow.startDragging();
 	}
 }
 
-watch(
-	() => props.vm.settingsOpen,
-	(open) => {
-		if (open) {
-			refreshBtStatus();
-		}
-	}
-);
-
 function openDownloadPicker() {
-	props.vm.dialogOpen({
-		title: "Seleziona cartella di destinazione",
-		directory: true,
-		multiple: false,
-	}).then(async (el) => {
-		if (el === null) return;
-		await utils.setDownloadPath(props.vm, el as string);
-	});
+	props.vm
+		.dialogOpen({
+			title: 'Seleziona cartella di destinazione',
+			directory: true,
+			multiple: false,
+		})
+		.then(async (el) => {
+			if (el === null) return;
+			await utils.setDownloadPath(props.vm, el as string);
+		});
 }
 
 function submitTrusted() {
 	const name = newDeviceName.value.trim();
 	if (!name) return;
-	emit('addTrustedDevice', name);
+	emit('add-trusted-device', name);
 	newDeviceName.value = '';
-}
-
-function onMaxMbInput(e: Event) {
-	const val = Math.max(1, Math.min(2048, Number((e.target as HTMLInputElement).value) || 10));
-	emit('setAutoCopyMaxMb', val);
-}
-
-function onAutoClearInput(e: Event) {
-	const raw = Number((e.target as HTMLInputElement).value);
-	const val = Number.isFinite(raw) && raw >= 0 ? Math.min(1440, Math.floor(raw)) : 0;
-	emit('setAutoClearMinutes', val);
 }
 </script>
 
 <template>
 	<div
 		v-if="vm.settingsOpen"
-		class="fixed inset-0 z-30 flex justify-center items-center bg-black/55 backdrop-blur-sm p-4"
-		@click.self="emit('close')">
-		<div
-			class="c-card rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden flex flex-col max-h-[85vh]"
-			style="color: var(--c-fg);">
-			<!-- Modal Header -->
-			<div class="flex flex-row justify-between items-center px-5 py-3.5 border-b c-border">
-				<h3 class="font-semibold text-base tracking-tight">
-					Impostazioni
-				</h3>
-				<button type="button" class="btn btn-ghost !h-8 !min-h-0 !px-2.5 active:scale-95" @click="emit('close')">
-					Chiudi
-				</button>
-			</div>
+		class="qs-settings-root"
+		:data-theme="resolvedTheme">
+		<WindowBar
+			mode="settings"
+			:theme="resolvedTheme"
+			:device-name="deviceName"
+			title="Impostazioni"
+			@mousedown="startDrag"
+			@close="appWindow.close()"
+			@minimize="appWindow.minimize()"
+			@maximize="appWindow.toggleMaximize()" />
 
-			<!-- Tabs -->
-			<div class="flex flex-row flex-wrap gap-1 px-4 pt-3 pb-2 border-b c-border" style="background-color: var(--c-view-bg);">
-				<button
-					v-for="tab in [
-						{ id: 'general', label: 'App' },
-						{ id: 'bluetooth', label: 'Bluetooth' },
-						{ id: 'themes', label: 'Temi' },
-						{ id: 'trusted', label: 'Fidati' },
-						{ id: 'uri', label: 'Appunti & URI' }
-					]"
-					:key="tab.id"
-					type="button"
-					class="px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
-					:style="activeTab === tab.id
-						? { backgroundColor: 'var(--c-accent)', color: 'var(--c-accent-fg)' }
-						: { backgroundColor: 'transparent', color: 'var(--c-fg-muted)' }"
-					@click="activeTab = tab.id as any">
-					{{ tab.label }}
-				</button>
-			</div>
+		<div class="qs-settings-body">
+			<SettingsSidebar
+				:active-section="activeSection"
+				:theme="resolvedTheme"
+				@update:active-section="activeSection = $event" />
 
-			<!-- Tab Body -->
-			<div class="p-4 overflow-y-auto flex-1 flex flex-col gap-2">
-				<!-- TAB 1: APP BASE -->
-				<template v-if="activeTab === 'general'">
-					<label
-						class="cursor-pointer flex flex-row justify-between items-center rounded-xl px-3.5 py-3 border c-border"
-						style="background-color: var(--c-view-bg);"
-						@click.prevent="utils.setAutoStart(vm, !vm.autostart)">
-						<span class="text-sm font-medium">Avvia al login</span>
-						<input type="checkbox" :checked="vm.autostart" class="cosmic-switch pointer-events-none">
-					</label>
+			<!-- SECTION 1: GENERALI -->
+			<main v-if="activeSection === 'general'" class="qs-settings-main">
+				<div class="qs-settings-scroll">
+					<header class="qs-settings-header">
+						<h1 class="qs-settings-header__title">Generali</h1>
+						<p class="qs-settings-header__subtitle">
+							Gestisci il nome del dispositivo, l’aspetto, i file ricevuti e gli appunti.
+						</p>
+					</header>
 
-					<label
-						class="cursor-pointer flex flex-row justify-between items-center rounded-xl px-3.5 py-3 border c-border"
-						style="background-color: var(--c-view-bg);"
-						@click.prevent="utils.setRealClose(vm, !vm.realclose)">
-						<span class="text-sm font-medium">Mantieni in background alla chiusura</span>
-						<input type="checkbox" :checked="!vm.realclose" class="cosmic-switch pointer-events-none">
-					</label>
-
-					<label
-						class="cursor-pointer flex flex-row justify-between items-center rounded-xl px-3.5 py-3 border c-border"
-						style="background-color: var(--c-view-bg);"
-						@click.prevent="utils.setStartMinimized(vm, !vm.startminimized)">
-						<span class="text-sm font-medium">Avvia minimizzato</span>
-						<input type="checkbox" :checked="vm.startminimized" class="cosmic-switch pointer-events-none">
-					</label>
-
-					<div
-						class="flex flex-row justify-between items-center gap-3 rounded-xl px-3.5 py-3 border c-border"
-						style="background-color: var(--c-view-bg);">
-						<div>
-							<div class="text-sm font-medium">Pulizia automatica trasferimenti</div>
-							<div class="text-xs c-muted">Minuti prima di svuotare la lista (0 = disattivato)</div>
+					<div class="qs-card-row">
+						<div class="qs-row-copy">
+							<span class="qs-row-title qs-row-title--strong">Nome del dispositivo</span>
+							<span class="qs-row-desc">Visibile agli altri dispositivi durante la condivisione.</span>
 						</div>
-						<div class="flex items-center gap-1.5 shrink-0">
-							<input
-								type="number"
-								min="0"
-								max="1440"
-								:value="autoClearMinutes"
-								class="w-16 rounded-lg px-2 py-1 text-xs text-center border c-border focus:outline-none"
-								style="background-color: var(--c-card-bg); color: var(--c-fg);"
-								@change="onAutoClearInput">
-							<span class="text-xs c-muted">min</span>
-						</div>
-					</div>
-
-					<button
-						type="button"
-						class="text-left flex flex-col items-start rounded-xl px-3.5 py-3 border c-border cursor-pointer"
-						style="background-color: var(--c-view-bg);"
-						@click="openDownloadPicker()">
-						<span class="text-sm font-medium">Cartella di download</span>
-						<span class="text-xs c-muted truncate w-full mt-0.5">
-							{{ vm.downloadPath ?? 'Cartella Scaricati predefinita' }}
-						</span>
-					</button>
-				</template>
-
-				<!-- TAB 2: BLUETOOTH -->
-				<template v-else-if="activeTab === 'bluetooth'">
-					<div
-						class="rounded-xl px-4 py-3.5 border c-border flex items-center justify-between gap-3"
-						style="background-color: var(--c-view-bg);">
-						<div class="min-w-0">
-							<div class="text-sm font-medium flex items-center gap-2">
-								<span>Adattatore Bluetooth Quick Share</span>
-								<span
-									class="inline-block w-2 h-2 rounded-full"
-									:style="{ backgroundColor: btStatus?.available ? 'var(--c-success)' : 'var(--c-error)' }" />
-							</div>
-							<div class="text-xs c-muted mt-1">
-								<template v-if="btStatus?.available">
-									Interfaccia <span class="font-mono">{{ btStatus.adapter_name }}</span>
-									({{ btStatus.address || 'MAC sconosciuto' }})
-								</template>
-								<template v-else>
-									{{ btStatus?.error || 'Controllo adattatore Bluetooth…' }}
-								</template>
-							</div>
-						</div>
-						<button type="button" class="btn !h-7 !min-h-0 !px-2.5 !text-xs shrink-0" @click="refreshBtStatus">
-							Aggiorna
-						</button>
-					</div>
-
-					<div
-						class="rounded-xl px-4 py-3 border c-border flex flex-col gap-1.5 text-xs c-muted"
-						style="background-color: var(--c-view-bg);">
-						<div class="text-sm font-medium" style="color: var(--c-fg);">
-							Protocolli attivi
-						</div>
-						<p>• Rilevamento BLE (Fast Initiation 0xFE2C / Quick Share 0xFEF3)</p>
-						<p>• Canale L2CAP CoC + GATT / RFCOMM con upgrade automatico a Wi-Fi LAN / Hotspot 5 GHz</p>
-						<p>• Soppressione automatica della scansione BLE durante i trasferimenti ad alta banda</p>
-					</div>
-				</template>
-
-				<!-- TAB 3: TEMI XML RUNTIME -->
-				<template v-else-if="activeTab === 'themes'">
-					<div class="flex items-center justify-between gap-2 mb-1">
-						<span class="text-xs c-muted truncate" :title="themesDir">{{ themesDir }}</span>
-						<div class="flex gap-1.5 shrink-0">
-							<button type="button" class="btn !h-7 !min-h-0 !px-2.5 !text-xs" @click="emit('reloadThemes')">
-								Ricarica
-							</button>
-							<button type="button" class="btn !h-7 !min-h-0 !px-2.5 !text-xs" @click="emit('openThemesDir')">
-								Apri cartella
+						<div class="qs-row-right">
+							<span class="qs-row-value">{{ deviceName }}</span>
+							<button type="button" class="qs-btn-outline-sm" @click="emit('open-rename')">
+								Rinomina…
 							</button>
 						</div>
 					</div>
 
-					<div class="grid grid-cols-2 gap-2">
+					<section class="qs-group">
+						<h2 class="qs-group__heading">ASPETTO</h2>
 						<button
-							v-for="t in themes"
-							:key="t.id"
 							type="button"
-							class="text-left rounded-xl p-3 border transition cursor-pointer flex flex-col gap-2"
-							:style="{
-								backgroundColor: 'var(--c-view-bg)',
-								borderColor: activeTheme === t.id ? 'var(--c-accent)' : 'var(--c-border)'
-							}"
-							@click="emit('selectTheme', t.id)">
-							<div class="flex items-center justify-between">
-								<span class="text-xs font-semibold truncate">{{ t.name }}</span>
-								<span
-									v-if="activeTheme === t.id"
-									class="w-2 h-2 rounded-full shrink-0"
-									style="background-color: var(--c-accent);" />
-							</div>
-							<div class="flex items-center gap-1.5">
-								<span class="w-4 h-4 rounded-full border border-white/20" :style="{ backgroundColor: t.colors.window_bg || '#06041b' }" />
-								<span class="w-4 h-4 rounded-full border border-white/20" :style="{ backgroundColor: t.colors.card_bg || '#16152f' }" />
-								<span class="w-4 h-4 rounded-full border border-white/20" :style="{ backgroundColor: t.colors.accent || '#ffffff' }" />
-								<span class="w-4 h-4 rounded-full border border-white/20" :style="{ backgroundColor: t.colors.success || '#5edb8c' }" />
-							</div>
+							class="qs-card-row qs-card-row--clickable"
+							@click="activeSection = 'themes'">
+							<span class="qs-row-title qs-row-title--lg">Tema</span>
+							<span class="qs-fake-select">
+								<span>{{ themeLabel }}</span>
+								<img :src="assets.chevronDown" alt="" width="15" height="15">
+							</span>
 						</button>
+					</section>
+
+					<section class="qs-group">
+						<h2 class="qs-group__heading">FILE RICEVUTI</h2>
+						<div class="qs-card-stack">
+							<div class="qs-stack-row qs-stack-row--tall">
+								<div class="qs-row-copy">
+									<span class="qs-row-title">Limite per la copia diretta</span>
+									<span class="qs-row-desc">
+										Fino al limite, copia negli appunti. Oltre il limite, salva su disco.
+									</span>
+								</div>
+								<div class="qs-number-select">
+									<select
+										class="qs-number-select__input"
+										:value="autoCopyMaxMb"
+										aria-label="Limite per la copia diretta in MB"
+										@change="emit('set-auto-copy-max-mb', Number(($event.target as HTMLSelectElement).value))">
+										<option v-for="mb in limitOptions" :key="mb" :value="mb">
+											{{ mb }}
+										</option>
+									</select>
+									<span class="qs-number-select__unit">MB</span>
+								</div>
+							</div>
+
+							<div class="qs-stack-divider" />
+
+							<div class="qs-stack-row">
+								<span class="qs-row-title">Cartella di salvataggio</span>
+								<button
+									type="button"
+									class="qs-folder-btn"
+									:title="vm.downloadPath ?? 'Cartella Scaricati predefinita'"
+									@click="openDownloadPicker">
+									<span class="qs-folder-btn__text">{{ downloadFolderLabel }}</span>
+									<img :src="assets.chevronDown" alt="" width="15" height="15">
+								</button>
+							</div>
+
+							<div class="qs-stack-divider" />
+
+							<div class="qs-stack-row">
+								<span class="qs-row-title">Copia automaticamente i file ricevuti</span>
+								<ToggleSwitch
+									:model-value="autoCopyFiles"
+									:theme="resolvedTheme"
+									aria-label="Copia automaticamente i file ricevuti"
+									@update:model-value="emit('set-auto-copy-files', $event)" />
+							</div>
+
+							<div class="qs-stack-divider" />
+
+							<div class="qs-stack-row">
+								<span class="qs-row-title">Mantieni in background alla chiusura</span>
+								<ToggleSwitch
+									:model-value="!vm.realclose"
+									:theme="resolvedTheme"
+									aria-label="Mantieni in background alla chiusura"
+									@update:model-value="utils.setRealClose(vm, !$event)" />
+							</div>
+						</div>
+					</section>
+
+					<section class="qs-group">
+						<h2 class="qs-group__heading">APPUNTI E PULIZIA</h2>
+						<div class="qs-card-stack">
+							<div class="qs-stack-row">
+								<span class="qs-row-title">Copia automaticamente il testo ricevuto</span>
+								<ToggleSwitch
+									:model-value="autoCopyText"
+									:theme="resolvedTheme"
+									aria-label="Copia automaticamente il testo ricevuto"
+									@update:model-value="emit('set-auto-copy-text', $event)" />
+							</div>
+
+							<div class="qs-stack-divider" />
+
+							<div class="qs-stack-row">
+								<span class="qs-row-title">Rimuovi i trasferimenti completati dopo 10 min</span>
+								<ToggleSwitch
+									:model-value="autoClearMinutes > 0"
+									:theme="resolvedTheme"
+									aria-label="Rimuovi i trasferimenti completati dopo 10 min"
+									@update:model-value="emit('set-auto-clear-minutes', $event ? 10 : 0)" />
+							</div>
+
+							<div class="qs-stack-divider" />
+
+							<div class="qs-stack-row">
+								<span class="qs-row-title">Avvia al login</span>
+								<ToggleSwitch
+									:model-value="vm.autostart"
+									:theme="resolvedTheme"
+									aria-label="Avvia al login"
+									@update:model-value="utils.setAutoStart(vm, $event)" />
+							</div>
+
+							<div class="qs-stack-divider" />
+
+							<div class="qs-stack-row">
+								<span class="qs-row-title">Avvia minimizzato</span>
+								<ToggleSwitch
+									:model-value="vm.startminimized"
+									:theme="resolvedTheme"
+									aria-label="Avvia minimizzato"
+									@update:model-value="utils.setStartMinimized(vm, $event)" />
+							</div>
+						</div>
+					</section>
+				</div>
+
+				<footer class="qs-settings-footer">
+					<button type="button" class="qs-btn-footer-secondary" @click="uriModalOpen = true">
+						Gestisci URI…
+					</button>
+					<button type="button" class="qs-btn-footer-primary" @click="emit('close')">
+						Chiudi
+					</button>
+				</footer>
+			</main>
+
+			<!-- SECTION 2: TEMI -->
+			<main v-else-if="activeSection === 'themes'" class="qs-settings-main">
+				<div class="qs-settings-scroll qs-themes-content">
+					<h1 class="qs-settings-header__title qs-themes-title">Temi</h1>
+
+					<div class="qs-themes-grid" role="radiogroup" aria-label="Selezione tema">
+						<ThemePreviewCard
+							v-for="opt in (['light', 'dark', 'system'] as ThemePreference[])"
+							:key="opt"
+							:option="opt"
+							:selected="themePreference === opt"
+							:theme="resolvedTheme"
+							@select="emit('set-theme-preference', $event)" />
 					</div>
-				</template>
+				</div>
 
-				<!-- TAB 3: TRUSTED DEVICES -->
-				<template v-else-if="activeTab === 'trusted'">
-					<p class="text-xs c-muted mb-1">
-						I trasferimenti provenienti da questi dispositivi vengono accettati automaticamente senza conferma.
-					</p>
+				<footer class="qs-settings-footer qs-settings-footer--end">
+					<button type="button" class="qs-btn-footer-primary" @click="emit('close')">
+						Chiudi
+					</button>
+				</footer>
+			</main>
 
-					<form class="flex gap-2 mb-2" @submit.prevent="submitTrusted">
+			<!-- SECTION 3: DISPOSITIVI FIDATI -->
+			<main v-else class="qs-settings-main">
+				<div class="qs-settings-scroll qs-trusted-content">
+					<header class="qs-settings-header">
+						<h1 class="qs-settings-header__title">Dispositivi fidati</h1>
+						<p class="qs-settings-header__subtitle">
+							Accetta automaticamente le richieste da questi dispositivi.
+						</p>
+					</header>
+
+					<form class="qs-trusted-form" @submit.prevent="submitTrusted">
 						<input
 							v-model="newDeviceName"
 							type="text"
-							placeholder="Nome dispositivo (es. Pixel 8, Galaxy S24…)"
-							class="flex-1 rounded-xl px-3 py-2 text-xs border c-border focus:outline-none"
-							style="background-color: var(--c-view-bg); color: var(--c-fg);">
-						<button type="submit" class="btn btn-primary !h-9 !min-h-0 !text-xs">
+							placeholder="Aggiungi dispositivo (es. Pixel di Alex, Laptop di casa…)"
+							class="qs-trusted-input">
+						<button type="submit" class="qs-btn-footer-primary">
 							Aggiungi
 						</button>
 					</form>
 
-					<div v-if="trustedDevices.length === 0" class="text-xs c-muted text-center py-6 rounded-xl border border-dashed c-border">
-						Nessun dispositivo fidato configurato.
-					</div>
+					<h2 class="qs-group__heading">DISPOSITIVI AUTORIZZATI</h2>
 
-					<div v-else class="flex flex-col gap-1.5">
-						<div
-							v-for="dev in trustedDevices"
-							:key="dev"
-							class="flex items-center justify-between px-3.5 py-2.5 rounded-xl border c-border"
-							style="background-color: var(--c-view-bg);">
-							<span class="text-sm font-medium truncate">{{ dev }}</span>
-							<button
-								type="button"
-								class="btn btn-ghost !h-7 !min-h-0 !px-2 !text-xs"
-								@click="emit('removeTrustedDevice', dev)">
-								Rimuovi
-							</button>
-						</div>
-					</div>
-				</template>
-
-				<!-- TAB 4: APPUNTI & GESTIONE URI -->
-				<template v-else-if="activeTab === 'uri'">
-					<p class="text-xs font-semibold uppercase tracking-wider c-muted px-0.5">
-						Link / URI ricevuti
-					</p>
-
-					<div class="flex flex-col gap-1.5">
-						<button
-							v-for="opt in [
-								{ id: 'ask', title: 'Manuale', desc: 'Mostra pulsanti Apri e Copia' },
-								{ id: 'copy', title: 'Copia automaticamente', desc: 'Copia subito il link negli appunti' },
-								{ id: 'open', title: 'Apri automaticamente', desc: 'Apri subito il link nel browser o app predefinita' }
-							]"
-							:key="opt.id"
-							type="button"
-							class="text-left rounded-xl px-3.5 py-2.5 border transition cursor-pointer flex items-center justify-between"
-							:style="{
-								backgroundColor: 'var(--c-view-bg)',
-								borderColor: uriBehavior === opt.id ? 'var(--c-accent)' : 'var(--c-border)'
-							}"
-							@click="emit('setUriBehavior', opt.id)">
-							<div>
-								<div class="text-sm font-medium">{{ opt.title }}</div>
-								<div class="text-xs c-muted">{{ opt.desc }}</div>
+					<div v-if="trustedDevices.length > 0" class="qs-card-stack">
+						<template v-for="(dev, index) in trustedDevices" :key="dev">
+							<div v-if="index > 0" class="qs-stack-divider" />
+							<div class="qs-trusted-row">
+								<span class="qs-trusted-row__icon">
+									<img :src="assets.deviceLaptop" alt="" width="20" height="20">
+								</span>
+								<div class="qs-trusted-row__meta">
+									<span class="qs-trusted-row__name">{{ dev }}</span>
+									<span class="qs-trusted-row__sub">Dispositivo autorizzato</span>
+								</div>
+								<button
+									type="button"
+									class="qs-trusted-remove-btn"
+									@click="emit('remove-trusted-device', dev)">
+									Rimuovi
+								</button>
 							</div>
-							<span
-								v-if="uriBehavior === opt.id"
-								class="w-2.5 h-2.5 rounded-full shrink-0"
-								style="background-color: var(--c-accent);" />
-						</button>
+						</template>
 					</div>
 
-					<p class="text-xs font-semibold uppercase tracking-wider c-muted px-0.5 mt-2">
-						Copia automatica negli appunti
-					</p>
-
-					<label
-						class="cursor-pointer flex flex-row justify-between items-center rounded-xl px-3.5 py-3 border c-border"
-						style="background-color: var(--c-view-bg);"
-						@click.prevent="emit('setAutoCopyText', !autoCopyText)">
-						<div>
-							<div class="text-sm font-medium">Testo semplice (non URI)</div>
-							<div class="text-xs c-muted">Copia subito qualsiasi testo ricevuto negli appunti</div>
-						</div>
-						<input type="checkbox" :checked="autoCopyText" class="cosmic-switch pointer-events-none">
-					</label>
-
-					<div
-						class="rounded-xl px-3.5 py-3 border c-border flex flex-col gap-2.5"
-						style="background-color: var(--c-view-bg);">
-						<label
-							class="cursor-pointer flex flex-row justify-between items-center"
-							@click.prevent="emit('setAutoCopyFiles', !autoCopyFiles)">
-							<div>
-								<div class="text-sm font-medium">File ricevuti sotto una soglia</div>
-								<div class="text-xs c-muted">Copia il file negli appunti (pronto per Ctrl+V)</div>
-							</div>
-							<input type="checkbox" :checked="autoCopyFiles" class="cosmic-switch pointer-events-none">
-						</label>
-
-						<div v-if="autoCopyFiles" class="flex items-center justify-between pt-2 border-t c-border">
-							<span class="text-xs c-muted">Dimensione massima (under)</span>
-							<div class="flex items-center gap-1.5">
-								<input
-									type="number"
-									min="1"
-									max="2048"
-									:value="autoCopyMaxMb"
-									class="w-16 rounded-lg px-2 py-1 text-xs text-center border c-border focus:outline-none"
-									style="background-color: var(--c-card-bg); color: var(--c-fg);"
-									@change="onMaxMbInput">
-								<span class="text-xs c-muted">MB</span>
-							</div>
-						</div>
+					<div v-else class="qs-trusted-empty">
+						Nessun dispositivo autorizzato al momento.
 					</div>
-				</template>
-			</div>
+				</div>
+
+				<footer class="qs-settings-footer qs-settings-footer--end">
+					<button type="button" class="qs-btn-footer-primary" @click="emit('close')">
+						Chiudi
+					</button>
+				</footer>
+			</main>
 		</div>
+
+		<UriHandlerModal
+			v-if="uriModalOpen"
+			:rules="uriRules"
+			:theme="resolvedTheme"
+			@update:rules="uriRules = $event"
+			@close="uriModalOpen = false" />
 	</div>
 </template>
+
+<style scoped>
+.qs-settings-root {
+	position: absolute;
+	inset: 0;
+	z-index: 25;
+	display: flex;
+	flex-direction: column;
+	background-color: var(--qs-bg-window);
+	color: var(--qs-text-primary);
+	font-family: var(--qs-font-sans);
+}
+
+.qs-settings-body {
+	display: flex;
+	flex: 1;
+	min-height: 0;
+}
+
+.qs-settings-main {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	justify-content: space-between;
+}
+
+.qs-settings-scroll {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 20px 32px 16px;
+}
+
+.qs-settings-header {
+	margin-bottom: 4px;
+}
+
+.qs-settings-header__title {
+	margin: 0;
+	font-size: 32px;
+	font-weight: 600;
+	line-height: 42px;
+	letter-spacing: -1px;
+	color: var(--qs-text-primary);
+}
+
+.qs-settings-header__subtitle {
+	margin: 2px 0 0;
+	font-size: 14px;
+	font-weight: 400;
+	line-height: 19px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-group {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.qs-group__heading {
+	margin: 4px 0 2px;
+	font-size: 11px;
+	font-weight: 700;
+	line-height: 15px;
+	letter-spacing: 0.95px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-card-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	min-height: 46px;
+	width: 100%;
+	padding: 6px 12px 6px 14px;
+	background-color: var(--qs-bg-surface);
+	border: 1px solid var(--qs-border);
+	border-radius: var(--qs-radius-group);
+	text-align: left;
+}
+
+.qs-card-row--clickable {
+	cursor: pointer;
+}
+
+.qs-card-row--clickable:hover {
+	border-color: var(--qs-border-strong);
+}
+
+.qs-card-stack {
+	display: flex;
+	flex-direction: column;
+	background-color: var(--qs-bg-surface);
+	border: 1px solid var(--qs-border);
+	border-radius: var(--qs-radius-group);
+}
+
+.qs-stack-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	min-height: 36px;
+	padding: 5px 17px 5px 14px;
+}
+
+.qs-stack-row--tall {
+	min-height: 46px;
+}
+
+.qs-stack-divider {
+	height: 1px;
+	margin: 0 14px;
+	background-color: var(--qs-border);
+}
+
+.qs-row-copy {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+}
+
+.qs-row-title {
+	font-size: 13px;
+	font-weight: 500;
+	line-height: 17px;
+	color: var(--qs-text-primary);
+}
+
+.qs-row-title--strong {
+	font-weight: 600;
+}
+
+.qs-row-title--lg {
+	font-size: 14px;
+	font-weight: 600;
+	line-height: 19px;
+}
+
+.qs-row-desc {
+	font-size: 11px;
+	font-weight: 400;
+	line-height: 15px;
+	color: var(--qs-text-muted);
+}
+
+.qs-row-right {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+}
+
+.qs-row-value {
+	font-size: 13px;
+	font-weight: 500;
+	color: var(--qs-text-primary);
+}
+
+.qs-btn-outline-sm {
+	height: 28px;
+	padding: 0 12px;
+	border-radius: 7px;
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface-elevated);
+	color: var(--qs-text-primary);
+	font-size: 12px;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.qs-fake-select {
+	display: inline-flex;
+	align-items: center;
+	justify-content: space-between;
+	width: 132px;
+	height: 33px;
+	padding: 0 10px;
+	border-radius: 8px;
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface-elevated);
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--qs-text-primary);
+}
+
+.qs-number-select {
+	display: inline-flex;
+	align-items: center;
+	justify-content: space-between;
+	width: 91px;
+	height: 27px;
+	padding: 0 9px;
+	border-radius: 7px;
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface-elevated);
+}
+
+.qs-number-select__input {
+	width: 44px;
+	border: 0;
+	background: transparent;
+	color: var(--qs-text-primary);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 600;
+	appearance: none;
+	cursor: pointer;
+	outline: none;
+}
+
+.qs-number-select__unit {
+	font-size: 11px;
+	font-weight: 500;
+	color: var(--qs-text-secondary);
+}
+
+.qs-folder-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-width: 132px;
+	max-width: 220px;
+	height: 27px;
+	padding: 0 10px;
+	border-radius: 8px;
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface-elevated);
+	color: var(--qs-text-primary);
+	font-size: 12px;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.qs-folder-btn__text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.qs-themes-title {
+	margin-bottom: 48px;
+}
+
+.qs-themes-grid {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 14px;
+}
+
+.qs-trusted-form {
+	display: flex;
+	gap: 10px;
+	margin: 4px 0 8px;
+}
+
+.qs-trusted-input {
+	flex: 1;
+	height: 34px;
+	padding: 0 12px;
+	border-radius: 8px;
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface);
+	color: var(--qs-text-primary);
+	font-family: inherit;
+	font-size: 13px;
+	outline: none;
+}
+
+.qs-trusted-input:focus {
+	border-color: var(--qs-border-strong);
+}
+
+.qs-trusted-row {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	min-height: 68px;
+	padding: 12px 17px 12px 13px;
+}
+
+.qs-trusted-row__icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 38px;
+	height: 38px;
+	flex-shrink: 0;
+	border-radius: 10px;
+	background-color: var(--qs-bg-icon-badge);
+}
+
+.qs-trusted-row__meta {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.qs-trusted-row__name {
+	font-size: 14px;
+	font-weight: 600;
+	line-height: 19px;
+	color: var(--qs-text-primary);
+}
+
+.qs-trusted-row__sub {
+	font-size: 12px;
+	font-weight: 400;
+	line-height: 16px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-trusted-remove-btn {
+	width: 79px;
+	height: 32px;
+	border-radius: var(--qs-radius-sm);
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-btn-secondary-bg);
+	color: var(--qs-btn-secondary-text);
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.qs-trusted-empty {
+	padding: 20px 16px;
+	border-radius: var(--qs-radius-group);
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface);
+	font-size: 13px;
+	color: var(--qs-text-secondary);
+}
+
+.qs-settings-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 11px 32px 12px;
+	border-top: 1px solid var(--qs-border);
+	flex-shrink: 0;
+}
+
+.qs-settings-footer--end {
+	justify-content: flex-end;
+}
+
+.qs-btn-footer-secondary {
+	width: 136px;
+	height: 34px;
+	border-radius: var(--qs-radius-sm);
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-btn-secondary-bg);
+	color: var(--qs-btn-secondary-text);
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.qs-btn-footer-primary {
+	width: 95px;
+	height: 34px;
+	border-radius: var(--qs-radius-sm);
+	border: 0;
+	background-color: var(--qs-btn-primary-bg);
+	color: var(--qs-btn-primary-text);
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+</style>

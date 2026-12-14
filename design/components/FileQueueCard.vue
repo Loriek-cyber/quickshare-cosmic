@@ -9,10 +9,12 @@ const props = withDefaults(
     files: QueuedFile[];
     theme?: ResolvedTheme;
     isDemoQueueFull?: boolean;
+    clearLabel?: string;
   }>(),
   {
     theme: 'light',
     isDemoQueueFull: true,
+    clearLabel: 'Tieni solo il PDF',
   },
 );
 
@@ -25,6 +27,7 @@ const assets = computed(() => getThemeAssets(props.theme));
 
 const totalSizeLabel = computed(() => {
   const total = props.files.reduce((sum, file) => sum + file.sizeMb, 0);
+  if (total <= 0) return '';
   return `${total.toFixed(1).replace('.', ',')} MB`;
 });
 </script>
@@ -41,7 +44,10 @@ const totalSizeLabel = computed(() => {
           <template v-for="(file, index) in files" :key="file.id">
             <div v-if="index > 0" class="qs-queue-list__divider" />
             <div class="qs-queue-list__row">
-              <span class="qs-queue-list__badge">{{ file.extension }}</span>
+              <span v-if="file.previewUrl" class="qs-queue-list__thumb-wrap">
+                <img :src="file.previewUrl" :alt="file.name" class="qs-queue-list__thumb" />
+              </span>
+              <span v-else class="qs-queue-list__badge">{{ file.extension }}</span>
               <span class="qs-queue-list__name">{{ file.name }}</span>
               <span class="qs-queue-list__size">{{ file.size }}</span>
             </div>
@@ -54,13 +60,13 @@ const totalSizeLabel = computed(() => {
 
     <div class="qs-queue-card__footer">
       <span class="qs-queue-card__summary">
-        {{ files.length }} file · {{ totalSizeLabel }}
+        {{ totalSizeLabel ? `${files.length} file · ${totalSizeLabel}` : `${files.length} file in coda` }}
       </span>
 
       <div class="qs-queue-card__actions">
         <button type="button" class="qs-btn-secondary" @click="emit('keep-only-first')">
           <img :src="assets.minus" alt="" width="16" height="16" />
-          <span>Tieni solo il PDF</span>
+          <span>{{ clearLabel }}</span>
         </button>
 
         <button
@@ -123,9 +129,30 @@ const totalSizeLabel = computed(() => {
 .qs-queue-list__row {
   display: flex;
   align-items: center;
-  gap: 13px;
-  height: 41px;
+  gap: 12px;
+  height: 46px;
   padding: 0 13px 0 12px;
+}
+
+.qs-queue-list__thumb-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  border: 1px solid var(--qs-border);
+  background-color: var(--qs-bg-surface);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.qs-queue-list__thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+  display: block;
 }
 
 .qs-queue-list__badge {

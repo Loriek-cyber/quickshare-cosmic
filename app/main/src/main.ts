@@ -3,6 +3,7 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 
 import './vue_lib/assets/main.postcss'
+import '@design/tokens/theme.css'
 
 import App from './App.vue'
 

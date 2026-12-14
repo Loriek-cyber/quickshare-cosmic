@@ -39,17 +39,41 @@ const assets = computed(() => getThemeAssets(props.theme));
 </script>
 
 <template>
-  <header class="qs-window-bar">
+  <header class="qs-window-bar" data-tauri-drag-region>
     <div class="qs-window-bar__left">
-      <div class="qs-traffic-lights" aria-label="Controlli finestra">
-        <button type="button" class="qs-traffic-btn" aria-label="Chiudi" @click="emit('close')">
-          <img :src="assets.windowClose" alt="" width="12" height="12" />
+      <div class="qs-traffic-lights" aria-label="Controlli finestra" @mousedown.stop>
+        <button
+          type="button"
+          class="qs-traffic-btn qs-traffic-btn--close"
+          title="Chiudi"
+          aria-label="Chiudi"
+          @click="emit('close')"
+        >
+          <svg class="qs-traffic-glyph" viewBox="0 0 8 8" width="8" height="8" aria-hidden="true">
+            <path d="M1.5 1.5L6.5 6.5M6.5 1.5L1.5 6.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          </svg>
         </button>
-        <button type="button" class="qs-traffic-btn" aria-label="Riduci" @click="emit('minimize')">
-          <img :src="assets.windowMinimize" alt="" width="12" height="12" />
+        <button
+          type="button"
+          class="qs-traffic-btn qs-traffic-btn--minimize"
+          title="Riduci a icona"
+          aria-label="Riduci a icona"
+          @click="emit('minimize')"
+        >
+          <svg class="qs-traffic-glyph" viewBox="0 0 8 8" width="8" height="8" aria-hidden="true">
+            <path d="M1.4 4H6.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          </svg>
         </button>
-        <button type="button" class="qs-traffic-btn" aria-label="Ingrandisci" @click="emit('maximize')">
-          <img :src="assets.windowMaximize" alt="" width="12" height="12" />
+        <button
+          type="button"
+          class="qs-traffic-btn qs-traffic-btn--maximize"
+          title="Ingrandisci"
+          aria-label="Ingrandisci"
+          @click="emit('maximize')"
+        >
+          <svg class="qs-traffic-glyph" viewBox="0 0 8 8" width="8" height="8" aria-hidden="true">
+            <path d="M4 1.4V6.6M1.4 4H6.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          </svg>
         </button>
       </div>
 
@@ -57,6 +81,7 @@ const assets = computed(() => getThemeAssets(props.theme));
         v-if="mode === 'home'"
         type="button"
         class="qs-device-title-btn"
+        @mousedown.stop
         @click="emit('open-rename')"
       >
         <span class="qs-device-title-btn__name">{{ deviceName }}</span>
@@ -66,7 +91,7 @@ const assets = computed(() => getThemeAssets(props.theme));
       <h1 v-else class="qs-settings-title">{{ title }}</h1>
     </div>
 
-    <div v-if="mode === 'home' && receiveNotification" class="qs-window-bar__center">
+    <div v-if="mode === 'home' && receiveNotification" class="qs-window-bar__center" @mousedown.stop>
       <ReceiveToast
         :notification="receiveNotification"
         :theme="theme"
@@ -74,7 +99,7 @@ const assets = computed(() => getThemeAssets(props.theme));
       />
     </div>
 
-    <div class="qs-window-bar__right">
+    <div class="qs-window-bar__right" @mousedown.stop>
       <template v-if="mode === 'home'">
         <div class="qs-segmented" role="radiogroup" aria-label="Modalità di visibilità">
           <button
@@ -138,7 +163,7 @@ const assets = computed(() => getThemeAssets(props.theme));
 .qs-traffic-lights {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -146,12 +171,46 @@ const assets = computed(() => getThemeAssets(props.theme));
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   padding: 0;
-  border: 0;
-  background: transparent;
+  border-radius: 999px;
+  border: 0.5px solid transparent;
   cursor: pointer;
+  transition: filter 0.12s ease, transform 0.1s ease;
+}
+
+.qs-traffic-btn:active {
+  transform: scale(0.92);
+}
+
+.qs-traffic-btn--close {
+  background-color: #ff5f57;
+  border-color: #e0443e;
+  color: #4d0000;
+}
+
+.qs-traffic-btn--minimize {
+  background-color: #febc2e;
+  border-color: #d89e24;
+  color: #5a3c00;
+}
+
+.qs-traffic-btn--maximize {
+  background-color: #28c840;
+  border-color: #1aab29;
+  color: #004d0f;
+}
+
+.qs-traffic-glyph {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  fill: none;
+}
+
+.qs-traffic-lights:hover .qs-traffic-glyph,
+.qs-traffic-btn:focus-visible .qs-traffic-glyph {
+  opacity: 0.9;
 }
 
 .qs-device-title-btn {

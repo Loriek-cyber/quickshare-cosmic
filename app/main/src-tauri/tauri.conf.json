@@ -44,15 +44,15 @@
   "app": {
     "windows": [
       {
-        "title": "RQuickShare",
-        "width": 760,
-        "height": 540,
-        "minWidth": 620,
-        "minHeight": 440,
+        "title": "QuickShare",
+        "width": 1000,
+        "height": 680,
+        "minWidth": 820,
+        "minHeight": 560,
         "resizable": true,
         "decorations": false,
         "fullscreen": false,
-        "backgroundColor": "#06041b"
+        "backgroundColor": "#101010"
       }
     ],
     "security": {

@@ -25,12 +25,22 @@ const assets = computed(() => getThemeAssets(props.theme));
 <template>
   <section class="qs-single-card">
     <div class="qs-single-card__body">
-      <RadarVisual variant="single" :theme="theme" :single-label="file.extension" />
+      <div v-if="file.previewUrl" class="qs-single-preview">
+        <img
+          :src="file.previewUrl"
+          :alt="`Anteprima di ${file.name}`"
+          class="qs-single-preview__img"
+        />
+        <span class="qs-single-preview__badge">{{ file.extension }}</span>
+      </div>
+      <RadarVisual v-else variant="single" :theme="theme" :single-label="file.extension" />
 
       <div class="qs-single-card__info">
         <p class="qs-single-card__eyebrow">PRONTO PER L’INVIO</p>
         <h2 class="qs-single-card__name">{{ file.name }}</h2>
-        <p class="qs-single-card__meta">{{ file.description }} · {{ file.size }}</p>
+        <p class="qs-single-card__meta">
+          {{ file.size ? `${file.description} · ${file.size}` : file.description }}
+        </p>
       </div>
     </div>
 
@@ -66,8 +76,42 @@ const assets = computed(() => getThemeAssets(props.theme));
 .qs-single-card__body {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 20px;
   min-height: 146px;
+}
+
+.qs-single-preview {
+  position: relative;
+  width: 120px;
+  height: 140px;
+  flex-shrink: 0;
+  border-radius: 12px;
+  border: 1px solid var(--qs-border);
+  background-color: var(--qs-bg-surface-elevated);
+  overflow: hidden;
+  box-shadow: var(--qs-shadow-toast);
+}
+
+.qs-single-preview__img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+  display: block;
+}
+
+.qs-single-preview__badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background-color: rgba(20, 20, 20, 0.78);
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  line-height: 12px;
 }
 
 .qs-single-card__info {

@@ -12,6 +12,7 @@ export interface ReceivedFile {
   sender: string;
   size: string;
   category: FileCategory;
+  previewUrl?: string;
 }
 
 export interface QueuedFile {
@@ -21,6 +22,7 @@ export interface QueuedFile {
   description: string;
   size: string;
   sizeMb: number;
+  previewUrl?: string;
 }
 
 export interface DiscoveredDevice {

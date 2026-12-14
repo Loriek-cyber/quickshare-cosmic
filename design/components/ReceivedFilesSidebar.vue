@@ -43,6 +43,9 @@ function iconForCategory(category: FileCategory): string {
       </div>
 
       <div class="qs-received-list">
+        <div v-if="files.length === 0" class="qs-received-empty">
+          Nessun file ricevuto
+        </div>
         <template v-for="(file, index) in files" :key="file.id">
           <div v-if="index > 0" class="qs-received-divider" />
           <button
@@ -50,12 +53,20 @@ function iconForCategory(category: FileCategory): string {
             class="qs-received-item"
             @click="emit('select-file', file)"
           >
-            <span class="qs-received-item__icon">
-              <img :src="iconForCategory(file.category)" alt="" width="16" height="16" />
+            <span class="qs-received-item__icon" :class="{ 'has-preview': Boolean(file.previewUrl) }">
+              <img
+                v-if="file.previewUrl"
+                :src="file.previewUrl"
+                :alt="file.name"
+                class="qs-received-item__thumb"
+              />
+              <img v-else :src="iconForCategory(file.category)" alt="" width="16" height="16" />
             </span>
             <span class="qs-received-item__meta">
               <span class="qs-received-item__name">{{ file.name }}</span>
-              <span class="qs-received-item__sub">{{ file.sender }} · {{ file.size }}</span>
+              <span class="qs-received-item__sub">
+                {{ file.size ? `${file.sender} · ${file.size}` : file.sender }}
+              </span>
             </span>
           </button>
         </template>
@@ -149,11 +160,25 @@ function iconForCategory(category: FileCategory): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   flex-shrink: 0;
   border-radius: 7px;
   background-color: var(--qs-bg-icon-badge);
+  overflow: hidden;
+}
+
+.qs-received-item__icon.has-preview {
+  border: 1px solid var(--qs-border);
+  background-color: var(--qs-bg-surface);
+}
+
+.qs-received-item__thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+  display: block;
 }
 
 .qs-received-item__meta {
@@ -186,6 +211,14 @@ function iconForCategory(category: FileCategory): string {
   height: 1px;
   margin: 0 11px;
   background-color: var(--qs-border);
+}
+
+.qs-received-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--qs-text-secondary);
 }
 
 .qs-simulate-btn {

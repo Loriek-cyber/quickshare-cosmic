@@ -18,6 +18,11 @@ export default defineConfig({
 			},
 		}),
 	],
+	resolve: {
+		alias: {
+			'@design': path.resolve(__dirname, '../../design'),
+		},
+	},
 	clearScreen: false,
 	envPrefix: ['VITE_', 'TAURI_'],
 	server: {
@@ -26,7 +31,8 @@ export default defineConfig({
 		fs: {
 			allow: [
 				// Optionally, include other directories
-				path.resolve(__dirname)
+				path.resolve(__dirname),
+				path.resolve(__dirname, '../../design'),
 			]
 		}
 	},
