@@ -621,7 +621,6 @@ async fn handle_http_connection(stream: TcpStream, hub: Arc<LocalSendHub>) -> st
                     text_payload: text_payload.clone(),
                     total_bytes,
                     ack_bytes: 0,
-                    is_personal: None,
                 }),
             });
 
@@ -665,7 +664,6 @@ async fn handle_http_connection(stream: TcpStream, hub: Arc<LocalSendHub>) -> st
                         text_payload,
                         total_bytes,
                         ack_bytes: total_bytes,
-                        is_personal: None,
                     }),
                 });
                 send_response(&mut stream, "204 No Content", None, &[]).await?;
@@ -720,7 +718,6 @@ async fn handle_http_connection(stream: TcpStream, hub: Arc<LocalSendHub>) -> st
                     text_payload: None,
                     total_bytes,
                     ack_bytes: 0,
-                    is_personal: None,
                 }),
             });
 
@@ -851,7 +848,6 @@ async fn handle_http_connection(stream: TcpStream, hub: Arc<LocalSendHub>) -> st
                             text_payload: None,
                             total_bytes: sess.total_bytes,
                             ack_bytes: sess.ack_bytes,
-                            is_personal: None,
                         }),
                     };
                     if all_done {

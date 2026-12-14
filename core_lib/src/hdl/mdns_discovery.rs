@@ -6,7 +6,6 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-use crate::google::certs::GLOBAL_CERT_MANAGER;
 use crate::utils::{is_not_self_ip, parse_mdns_endpoint_info_full};
 use crate::DeviceType;
 
@@ -25,11 +24,6 @@ pub struct EndpointInfo {
     pub ble_addr: Option<String>,
     #[serde(default)]
     pub ble_psm: Option<u16>,
-    /// True if resolved via a Google / personal-device certificate.
-    #[serde(default)]
-    pub is_personal: Option<bool>,
-    #[serde(default)]
-    pub account_name: Option<String>,
 }
 
 pub struct MDnsDiscovery {
@@ -76,26 +70,7 @@ impl MDnsDiscovery {
                                         continue;
                                     };
 
-                                    let mut dn = parsed.name;
-                                    let mut is_personal = false;
-                                    let mut account_name = None;
-
-                                    if let Some(resolved) = GLOBAL_CERT_MANAGER
-                                        .resolve_encrypted_advertisement(
-                                            &parsed.salt,
-                                            &parsed.encrypted_metadata_key,
-                                        )
-                                    {
-                                        info!(
-                                            "MDnsDiscovery: resolved personal device {:?} via certificate",
-                                            resolved.device_name
-                                        );
-                                        dn = Some(resolved.device_name);
-                                        is_personal = true;
-                                        account_name = resolved.account_name;
-                                    }
-
-                                    let Some(dn) = dn else {
+                                    let Some(dn) = parsed.name else {
                                         continue;
                                     };
 
@@ -116,8 +91,6 @@ impl MDnsDiscovery {
                                             present: Some(true),
                                             ble_addr: None,
                                             ble_psm: None,
-                                            is_personal: Some(is_personal),
-                                            account_name,
                                         };
                                         info!("ServiceResolved: Resolved a new service: {:?}", ei);
                                         cache.insert(fullname.clone(), ei.clone());

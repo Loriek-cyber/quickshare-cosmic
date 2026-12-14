@@ -414,7 +414,7 @@ impl TcpServer {
             };
             match dial_res {
                 Ok(stream) => {
-                    connected = Some((stream, target.rdi, target.resolved_cert));
+                    connected = Some((stream, target.rdi));
                     break;
                 }
                 Err(e) => {
@@ -428,7 +428,7 @@ impl TcpServer {
             }
         }
 
-        let Some((stream, rdi, resolved_cert)) = connected else {
+        let Some((stream, rdi)) = connected else {
             return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BLE connect failed")));
         };
 
@@ -449,7 +449,6 @@ impl TcpServer {
             si.ob,
             rdi,
         );
-        or.set_remote_cert(resolved_cert);
         cancel_watcher.abort();
         if connect_ctk.is_cancelled() {
             or.abort_transport();

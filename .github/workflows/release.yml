@@ -1,87 +1,126 @@
-name: Create Release
+name: Release
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag Name'
+        description: 'Release tag (e.g. v0.12.0)'
         required: true
-  push:
-    tags:
-      - '*'
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create as draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build_release:
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            name: main
+            name: linux-x86_64
             target_path: app/main
-            dependencies: |
-              sudo apt-get install -y libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev
+            cache_directory: app/main/src-tauri/target
+          - os: ubuntu-22.04
+            name: linux-x86_64-legacy
+            target_path: app/main
+            cache_directory: app/main/src-tauri/target
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
+            target_path: app/main
             cache_directory: app/main/src-tauri/target
           - os: macos-latest
-            name: main
+            name: macos-arm64
             target_path: app/main
             cache_directory: app/main/src-tauri/target
-          - os: macos-13
-            name: main
+          - os: macos-15-intel
+            name: macos-x86_64
             target_path: app/main
             cache_directory: app/main/src-tauri/target
     steps:
       - uses: actions/checkout@v4
+
       - uses: pnpm/action-setup@v4
         with:
-          version: 8
+          version: 9
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
         with:
           cache-directories: "${{ github.workspace }}/${{ matrix.cache_directory }}"
+
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install Linux dependencies for U
-        if: contains(matrix.os, 'macos') == false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-      - name: Install Linux dependencies
-        if: contains(matrix.os, 'macos') == false
-        run: ${{ matrix.dependencies }}
+          sudo apt-get install -y \
+            libdbus-1-dev \
+            libbluetooth-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf
 
-      - name: GLIBC version
-        if: contains(matrix.os, 'macos') == false
+      - name: Print GLIBC version
+        if: runner.os == 'Linux'
         run: |
           GLIBC_VER=$(ldd --version | head -n1 | awk '{print $NF}')
           echo "GLIBC version: ${GLIBC_VER}"
 
       - name: Build Vite + Tauri
         run: |
-          rm -rf ${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/
-          cd ./${{ matrix.target_path }}
-          pnpm install
+          rm -rf "${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/"
+          cd "./${{ matrix.target_path }}"
+          pnpm install --no-frozen-lockfile
           pnpm build
-          cd ${{ github.workspace }}
-          ./rename_build.sh ${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/ ${{ matrix.name }}
+          cd "${{ github.workspace }}"
+          ./rename_build.sh "${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/" "${{ matrix.name }}"
 
-      - name: Add files to release
-        if: github.event_name != 'workflow_dispatch'
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickshare-cosmic-${{ matrix.name }}
+          path: |
+            ${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/*/r-quick-share-${{ matrix.name }}*
+
+      - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+          name: QuickShare COSMIC ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || contains(github.ref_name, '-') }}
+          generate_release_notes: true
           files: |
             ${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/*/r-quick-share-${{ matrix.name }}*
           fail_on_unmatched_files: true
-
-      - name: Upload artifacts
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: artifact-debug-rquickshare-${{ matrix.os }}
-          path: |
-            ${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/*/r-quick-share-${{ matrix.name }}*

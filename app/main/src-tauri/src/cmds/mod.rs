@@ -14,5 +14,5 @@ mod themes;
 pub use themes::*;
 mod clipboard;
 pub use clipboard::*;
-mod google;
-pub use google::*;
+mod bluetooth;
+pub use bluetooth::*;

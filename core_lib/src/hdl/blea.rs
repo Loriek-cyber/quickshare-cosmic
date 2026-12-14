@@ -11,7 +11,6 @@ use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::google::certs::GLOBAL_CERT_MANAGER;
 use crate::hdl::{scanning_suppressed, BleScanSuppressor, Visibility};
 
 static ADV_CYCLE: Lazy<Notify> = Lazy::new(Notify::new);
@@ -327,18 +326,13 @@ impl ReceiverAdvertiser {
     const RETRY: Duration = Duration::from_secs(3);
     const CYCLE_GRACE: Duration = Duration::from_millis(1500);
 
-    fn build_payloads(&self, vis: Visibility) -> Vec<(&'static str, Vec<u8>)> {
-        let self_share_id = if vis == Visibility::SelfShare {
-            GLOBAL_CERT_MANAGER.next_self_share_advertisement_identity()
-        } else {
-            None
-        };
+    fn build_payloads(&self, _vis: Visibility) -> Vec<(&'static str, Vec<u8>)> {
         let full_advert = receiver_service_data(
             self.endpoint_id,
             self.device_type,
             &self.device_name,
             self.l2cap_psm,
-            self_share_id,
+            None,
         );
         if let Ok(mut guard) = self.slot0_advert.write() {
             *guard = full_advert.clone();

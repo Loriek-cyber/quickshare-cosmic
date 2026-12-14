@@ -24,16 +24,11 @@ use crate::manager::TcpServer;
 
 pub mod channel;
 mod errors;
-pub mod google;
 mod hdl;
 pub mod listen;
 mod manager;
 mod utils;
 
-pub use google::{
-    CertificateManager, GoogleAccountInfo, GoogleAuthConfig, GoogleOAuthResult, GoogleSyncReport,
-    NearbySharingApiClient, PersonalDeviceSummary,
-};
 pub use hdl::info::TransferMetadata;
 pub use hdl::{EndpointInfo, OutboundPayload, State, TextPayloadType, Visibility};
 pub use manager::SendInfo;
@@ -53,10 +48,6 @@ pub mod securegcm {
 
 pub mod location_nearby_connections {
     include!(concat!(env!("OUT_DIR"), "/location.nearby.connections.rs"));
-}
-
-pub mod nearby_sharing_proto {
-    include!(concat!(env!("OUT_DIR"), "/nearby.sharing.proto.rs"));
 }
 
 static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
@@ -125,9 +116,6 @@ impl RQS {
         self.tracker = Some(tracker.clone());
         self.ctoken = Some(ctoken.clone());
 
-        // Ensure local Self-Share / Personal Device cryptographic certificates exist.
-        let _ = google::certs::GLOBAL_CERT_MANAGER.ensure_private_certificates();
-
         let endpoint_id: Vec<u8> = rand::rng()
             .sample_iter(Alphanumeric)
             .take(4)
@@ -195,18 +183,12 @@ impl RQS {
             };
             let l2cap_psm = l2cap.as_ref().map(|(_, psm)| *psm);
 
-            let initial_vis = *self.visibility_receiver.borrow();
-            let self_share_id = if initial_vis == Visibility::SelfShare {
-                google::certs::GLOBAL_CERT_MANAGER.next_self_share_advertisement_identity()
-            } else {
-                None
-            };
             let initial_advert = crate::hdl::receiver_service_data(
                 endpoint_id_arr,
                 DeviceType::Laptop as u8,
                 &rx_device_name,
                 l2cap_psm,
-                self_share_id,
+                None,
             );
             let slot0_advert = Arc::new(RwLock::new(initial_advert));
 

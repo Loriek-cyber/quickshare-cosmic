@@ -17,7 +17,6 @@ use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::{InnerState, State};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage, TransferType};
-use crate::google::certs::{PairedKeyVerificationOutcome, GLOBAL_CERT_MANAGER};
 use crate::hdl::{TextPayloadInfo, TextPayloadType};
 use crate::hdl::info::{InternalFileInfo, TransferMetadata};
 use crate::location_nearby_connections::payload_transfer_frame::{
@@ -1181,25 +1180,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
             .as_ref()
             .ok_or_else(|| anyhow!("Missing endpoint info"))?;
 
-        // Support both plaintext ("Everyone") and encrypted ("Your Devices") endpoint_info!
+        // Support plaintext ("Everyone") endpoint_info.
         if let Ok(parsed) = crate::utils::parse_endpoint_info_bytes(endpoint_info) {
-            if let Some(resolved) = GLOBAL_CERT_MANAGER
-                .resolve_encrypted_advertisement(&parsed.salt, &parsed.encrypted_metadata_key)
-            {
-                return Ok(RemoteDeviceInfo {
-                    name: resolved.device_name,
-                    device_type: parsed.device_type,
-                });
-            }
             if let Some(name) = parsed.name {
                 return Ok(RemoteDeviceInfo {
                     name,
-                    device_type: parsed.device_type,
-                });
-            }
-            if !parsed.visible {
-                return Ok(RemoteDeviceInfo {
-                    name: "Dispositivo personale".to_string(),
                     device_type: parsed.device_type,
                 });
             }
@@ -1418,26 +1403,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
 
         self.send_frame(response.encode_to_vec()).await?;
 
-        let signed_data = self
-            .state
-            .raw_auth_token
-            .as_deref()
-            .and_then(|t| GLOBAL_CERT_MANAGER.sign_paired_key_token(true, t))
-            .unwrap_or_else(|| gen_random(72));
-        let secret_id_hash = self
-            .state
-            .raw_auth_token
-            .as_deref()
-            .and_then(|t| GLOBAL_CERT_MANAGER.hash_auth_token_for_remote(self.state.remote_cert.as_ref(), t))
-            .unwrap_or_else(|| gen_random(6));
-
         let paired_encryption = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
             v1: Some(sharing_nearby::V1Frame {
                 r#type: Some(sharing_nearby::v1_frame::FrameType::PairedKeyEncryption.into()),
                 paired_key_encryption: Some(sharing_nearby::PairedKeyEncryptionFrame {
-                    secret_id_hash: Some(secret_id_hash),
-                    signed_data: Some(signed_data),
+                    secret_id_hash: Some(gen_random(6)),
+                    signed_data: Some(gen_random(72)),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1975,14 +1947,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
                 debug!("Processing State::ReceivedPairedKeyResult");
                 // Newer senders (Pixel) may interleave extra frames before the
                 // introduction; wait for the actual introduction instead of erroring.
-                if let Some(ref ci) = v1_frame.certificate_info {
-                    let dev_name = self.state.remote_device_info.as_ref().map(|r| r.name.clone());
-                    let _ = GLOBAL_CERT_MANAGER.upsert_wire_public_certificates(
-                        &ci.public_certificate,
-                        dev_name,
-                        true,
-                    );
-                }
                 if v1_frame.introduction.is_some() {
                     self.process_introduction(v1_frame).await?;
                 } else {
@@ -2011,40 +1975,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
             return Err(anyhow!("Missing required fields"));
         }
 
-        let pke = v1_frame.paired_key_encryption.as_ref().unwrap();
-        let (outcome, resolved_name) = match self.state.raw_auth_token.as_deref() {
-            Some(tok) => GLOBAL_CERT_MANAGER.verify_remote_paired_key(
-                true,
-                tok,
-                pke.signed_data.as_deref().unwrap_or(&[]),
-                pke.optional_signed_data.as_deref(),
-                pke.secret_id_hash.as_deref().unwrap_or(&[]),
-                self.state.remote_cert.as_ref(),
-            ),
-            None => (PairedKeyVerificationOutcome::Unable, None),
-        };
-        let status = match outcome {
-            PairedKeyVerificationOutcome::VerifiedPersonal => {
-                self.state.is_personal = true;
-                if let Some(name) = resolved_name {
-                    if let Some(ref mut rdi) = self.state.remote_device_info {
-                        if rdi.name.is_empty() || rdi.name == "Unknown" {
-                            rdi.name = name;
-                        }
-                    }
-                }
-                paired_key_result_frame::Status::Success
-            }
-            PairedKeyVerificationOutcome::Failed => paired_key_result_frame::Status::Fail,
-            PairedKeyVerificationOutcome::Unable => paired_key_result_frame::Status::Unable,
-        };
-
         let paired_result = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
             v1: Some(sharing_nearby::V1Frame {
                 r#type: Some(sharing_nearby::v1_frame::FrameType::PairedKeyResult.into()),
                 paired_key_result: Some(sharing_nearby::PairedKeyResultFrame {
-                    status: Some(status.into()),
+                    status: Some(paired_key_result_frame::Status::Unable.into()),
                     os_type: Some(100), // LINUX
                 }),
                 ..Default::default()
@@ -2161,7 +2097,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
                 pin_code: self.state.pin_code.clone(),
                 total_bytes,
                 ack_bytes: 0,
-                is_personal: Some(self.state.is_personal),
                 ..Default::default()
             };
 
@@ -2185,7 +2120,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
                         text_type: Some(TextPayloadType::Url),
                         text_description: meta.text_title.clone(),
                         pin_code: self.state.pin_code.clone(),
-                        is_personal: Some(self.state.is_personal),
                         ..Default::default()
                     };
 
@@ -2208,7 +2142,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
                         text_type: Some(TextPayloadType::Text),
                         text_description: meta.text_title.clone(),
                         pin_code: self.state.pin_code.clone(),
-                        is_personal: Some(self.state.is_personal),
                         ..Default::default()
                     };
 
@@ -2240,7 +2173,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
                 text_type: Some(TextPayloadType::Wifi),
                 text_description: meta.ssid.clone(),
                 pin_code: self.state.pin_code.clone(),
-                is_personal: Some(self.state.is_personal),
                 ..Default::default()
             };
 

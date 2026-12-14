@@ -44,7 +44,7 @@ function selectVis(v: Visibility) {
 		</h2>
 
 		<div class="flex items-center gap-2" @mousedown.stop>
-			<!-- Visibility mode selector: Tutti | Personali | Nascosto -->
+			<!-- Visibility mode selector: Tutti | Nascosto -->
 			<div
 				class="flex items-center rounded-lg p-0.5 border c-border text-[11px] font-medium"
 				style="background-color: var(--c-view-bg);"
@@ -52,7 +52,6 @@ function selectVis(v: Visibility) {
 				<button
 					v-for="opt in [
 						{ id: 'Visible' as Visibility, label: 'Tutti' },
-						{ id: 'SelfShare' as Visibility, label: 'Personali' },
 						{ id: 'Invisible' as Visibility, label: 'Nascosto' }
 					]"
 					:key="opt.id"

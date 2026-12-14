@@ -62,16 +62,7 @@
 							style="background-color: var(--c-elevated-bg); color: var(--c-fg-muted);">
 							Wi-Fi
 						</span>
-						<span
-							v-if="item.isPersonal"
-							class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
-							style="background-color: var(--c-accent); color: var(--c-accent-fg);">
-							Personale
-						</span>
 					</div>
-					<p v-if="item.endpoint && item.accountName" class="text-[11px] c-muted truncate">
-						{{ item.accountName }}
-					</p>
 
 					<div v-if="item.state === 'WaitingForUserConsent'" class="flex-1 flex flex-col justify-between">
 						<p class="mt-1.5 text-xs c-muted">
@@ -361,14 +352,10 @@ export default {
 						this.requests.push(merged);
 					}
 
-					// Auto-accept from Trusted Devices or cryptographically verified Personal Devices (Google)
+					// Auto-accept from Trusted Devices
 					if (merged.state === 'WaitingForUserConsent' && !this.autoAcceptedIds.has(merged.id)) {
 						const senderName = merged.meta?.source?.name ?? '';
-						if (merged.meta?.is_personal) {
-							this.autoAcceptedIds.add(merged.id);
-							await this.sendCmd(this, merged.id, 'AcceptTransfer');
-							this.toastStore.addToast(`Accettato automaticamente (dispositivo personale: ${senderName || 'Google'})`, ToastType.Success);
-						} else if (senderName && this.isTrusted(senderName)) {
+						if (senderName && this.isTrusted(senderName)) {
 							this.autoAcceptedIds.add(merged.id);
 							await this.sendCmd(this, merged.id, 'AcceptTransfer');
 							this.toastStore.addToast(`Accettato automaticamente da ${senderName}`, ToastType.Success);
@@ -488,18 +475,6 @@ export default {
 			this.unlisten.push(
 				await listen('visibility_updated', async () => {
 					await this.getVisibility(this);
-				})
-			);
-
-			this.unlisten.push(
-				await listen('google_account_updated', () => {
-					this.toastStore.addToast('Account Google collegato', ToastType.Success);
-				})
-			);
-
-			this.unlisten.push(
-				await listen<string>('google_oauth_error', (event) => {
-					this.toastStore.addToast(`Errore login Google: ${event.payload}`, ToastType.Error);
 				})
 			);
 

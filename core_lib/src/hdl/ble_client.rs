@@ -20,7 +20,6 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::google::certs::{DecryptedPublicCertificate, GLOBAL_CERT_MANAGER};
 use crate::hdl::{
     build_ack_frame, build_intro_frame, read_frame, send_frame, EndpointInfo, MigratableStream,
     CMD_REQUEST_DATA_CONNECTION, CMD_RESPONSE_DATA_CONNECTION_READY, SOCKET_CTRL_DISCONNECTION,
@@ -44,9 +43,6 @@ pub struct BleTarget {
     pub bt_mac: Option<Address>,
     pub endpoint_id: [u8; 4],
     pub rdi: RemoteDeviceInfo,
-    pub is_personal: bool,
-    pub account_name: Option<String>,
-    pub resolved_cert: Option<DecryptedPublicCertificate>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,41 +130,12 @@ pub fn decode_receiver_advert(sd: &[u8]) -> Option<ReceiverAdvert> {
 
 impl ReceiverAdvert {
     /// Converts a decoded BLE advertisement into a connectable `BleTarget`.
-    /// For hidden (`visible == false`) personal devices, attempts to decrypt
-    /// `(salt, encrypted_metadata_key)` using `GLOBAL_CERT_MANAGER`!
     pub fn into_target(self, addr: Address, addr_type: AddressType) -> Option<BleTarget> {
-        let mut name = self.name;
-        let mut bt_mac = self.bt_mac;
-        let mut is_personal = false;
-        let mut account_name = None;
-        let mut resolved_cert = None;
-
-        if let (Some(salt), Some(enc_key)) = (self.salt, self.encrypted_metadata_key) {
-            if let Some(resolved) =
-                GLOBAL_CERT_MANAGER.resolve_encrypted_advertisement(&salt, &enc_key)
-            {
-                info!(
-                    "{INNER_NAME}: resolved personal device {:?} (self_share={}) via certificate!",
-                    resolved.device_name, resolved.for_self_share
-                );
-                name = Some(resolved.device_name);
-                is_personal = true;
-                account_name = resolved.account_name;
-                if bt_mac.is_none() {
-                    if let Some(mac) = resolved.bluetooth_mac {
-                        bt_mac = Some(Address::new(mac));
-                    }
-                }
-                resolved_cert = Some(resolved.certificate);
-            }
-        }
-
-        // Ignore non-visible devices unless we resolved them as a personal device!
-        if !self.visible && !is_personal {
+        if !self.visible {
             return None;
         }
 
-        if self.psm.is_none() && bt_mac.is_none() {
+        if self.psm.is_none() && self.bt_mac.is_none() {
             return None;
         }
 
@@ -176,15 +143,12 @@ impl ReceiverAdvert {
             addr,
             addr_type,
             psm: self.psm,
-            bt_mac,
+            bt_mac: self.bt_mac,
             endpoint_id: self.endpoint_id,
             rdi: RemoteDeviceInfo {
-                name: name.unwrap_or_else(|| addr.to_string()),
+                name: self.name.unwrap_or_else(|| addr.to_string()),
                 device_type: self.device_type,
             },
-            is_personal,
-            account_name,
-            resolved_cert,
         })
     }
 }
@@ -238,12 +202,11 @@ pub async fn scan_once(
             let live = dev.rssi().await.ok().flatten().is_some();
             if logged.insert(addr) {
                 info!(
-                    "{INNER_NAME}: receiver {} ({}) psm={:?} bt_mac={:?} personal={} name {:?}{}",
+                    "{INNER_NAME}: receiver {} ({}) psm={:?} bt_mac={:?} name {:?}{}",
                     addr,
                     addr_type,
                     t.psm,
                     t.bt_mac,
-                    t.is_personal,
                     t.rdi.name,
                     if live { "" } else { " (cached)" }
                 );
@@ -403,8 +366,6 @@ pub async fn ble_discovery(sender: Sender<EndpointInfo>, ctk: CancellationToken)
                         present: Some(true),
                         ble_addr: Some(t.bt_mac.unwrap_or(t.addr).to_string()),
                         ble_psm: t.psm,
-                        is_personal: Some(t.is_personal),
-                        account_name: t.account_name,
                         ..Default::default()
                     });
                 }
@@ -707,53 +668,5 @@ mod tests {
         let resp =
             hex::decode("070001001900163514360011090004350c35031901003505190003080900").unwrap();
         assert_eq!(parse_sdp_rfcomm_channel(&resp), Some(9));
-    }
-
-    #[test]
-    fn decodes_hidden_self_share_ble_advert_and_resolves_via_certificate() {
-        use crate::google::certs::{DecryptedPublicCertificate, PrivateCertificate, StoredPublicCertificate};
-        use crate::hdl::blea::receiver_service_data;
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let mut priv_cert = PrivateCertificate::generate(
-            now - 60,
-            "Pixel Personale".to_string(),
-            "Utente Test".to_string(),
-            "utente@example.com".to_string(),
-            "gaia-42".to_string(),
-            String::new(),
-            vec![0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC],
-            true,
-        )
-        .unwrap();
-
-        let rpc_pub = priv_cert.to_rpc_public_certificate().unwrap();
-        let stored = StoredPublicCertificate::from_rpc(&rpc_pub, "google");
-        let (salt, enc_key) = priv_cert.encrypt_metadata_key().unwrap();
-        let mut enc_id = [0u8; 16];
-        enc_id[..2].copy_from_slice(&salt);
-        enc_id[2..].copy_from_slice(&enc_key);
-
-        // Emit a real 0xFEF3 hidden Self-Share BLE advertisement (no plaintext name on the air!)
-        let sd = receiver_service_data(*b"SELF", 1, "IGNORED", Some(0x0085), Some(enc_id));
-        let adv = decode_receiver_advert(&sd).expect("should decode SelfShare BLE advert");
-        assert!(!adv.visible, "SelfShare advert must not expose plaintext name");
-        assert!(adv.name.is_none());
-        assert_eq!(adv.psm, Some(0x0085));
-        assert_eq!(adv.salt, Some(salt));
-        assert_eq!(adv.encrypted_metadata_key, Some(enc_key));
-
-        // Decrypt using stored Google PublicCertificate
-        let dec = DecryptedPublicCertificate::decrypt_from(&stored, &salt, &enc_key)
-            .expect("should decrypt hidden BLE advertisement");
-        assert_eq!(dec.metadata.device_name, "Pixel Personale");
-        assert_eq!(dec.metadata.account_name, "utente@example.com");
-        assert_eq!(
-            dec.metadata.bluetooth_mac_address,
-            vec![0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]
-        );
     }
 }

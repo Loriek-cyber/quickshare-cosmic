@@ -5,7 +5,7 @@
     <strong>Nearby Share / Quick Share &amp; LocalSend client for Linux and macOS</strong>
   </p>
   <p>
-    A fork of <a href="https://github.com/Martichou/rquickshare">Martichou/rquickshare</a> with a COSMIC-inspired UI, Google Account sync, LocalSend support, and expanded Linux transport handlers.
+    A fork of <a href="https://github.com/Martichou/rquickshare">Martichou/rquickshare</a> with a COSMIC-inspired UI, LocalSend support, and expanded Linux transport handlers.
   </p>
 </div>
 
@@ -13,7 +13,6 @@
 
 - **Quick Share / Nearby Share**: Send and receive files and text over Wi-Fi LAN with mDNS discovery and improved TCP transfer reliability.
 - **Expanded Linux Transports (Experimental)**: Support for BLE advertising/scanning, GATT, L2CAP, and Wi-Fi Hotspot bandwidth upgrades on Linux.
-- **Google Account Sync**: Sign in with a Google account to synchronize Nearby Sharing certificates and share with your personal devices.
 - **LocalSend v2.1 Support**: Built-in LocalSend discovery (UDP multicast on port `53317`) and file transfer alongside Quick Share.
 - **COSMIC-Inspired UI & Custom Themes**: Frameless dark UI with XML-based themes stored in `~/.config/rquickshare/themes/`:
   - `COSMIC Dark` (default)
@@ -23,11 +22,15 @@
   - `COSMIC Light`
 - **Clipboard Integration**: Automatically copy received files to the clipboard (with configurable size limit).
 
+## Installation
+
+Pre-built packages (`.deb`, `.rpm`, `.AppImage` for Linux x86\_64 / ARM64, and `.dmg` for macOS Apple Silicon / Intel) are published automatically via GitHub Actions on the [Releases](https://github.com/Loriek-cyber/quickshare-cosmic/releases) page.
+
 ## Building from Source
 
 The repository is split into two main components:
 
-- **`core_lib`**: Rust library implementing Quick Share discovery, encryption, Google certificate sync, and transport protocols.
+- **`core_lib`**: Rust library implementing Quick Share discovery, encryption, and transport protocols.
 - **`app/main`**: Tauri v2 + Vue 3 desktop application with LocalSend integration, theme management, and system tray support.
 
 ### Prerequisites

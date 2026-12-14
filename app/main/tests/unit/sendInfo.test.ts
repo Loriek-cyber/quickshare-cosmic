@@ -27,8 +27,6 @@ describe('sendInfo duplicate-send protection', () => {
 		present: true,
 		ble_addr: 'DC:C4:9C:52:02:EE',
 		ble_psm: null,
-		is_personal: false,
-		account_name: null,
 	};
 
 	it('sends payload only once on rapid double-click and immediately shows connecting state', async () => {
@@ -66,8 +64,6 @@ describe('sendInfo duplicate-send protection', () => {
 			present: true,
 			ble_addr: null,
 			ble_psm: null,
-			is_personal: false,
-			account_name: null,
 		};
 		const { vm, invoke } = createMockVM([bleEndpoint], ['/tmp/a.bin']);
 		await utils.sendInfo(vm, bleEndpoint.id);

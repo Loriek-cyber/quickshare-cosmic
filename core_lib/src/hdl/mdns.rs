@@ -9,10 +9,7 @@ use tokio::time::{interval_at, Instant};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-use crate::google::certs::GLOBAL_CERT_MANAGER;
-use crate::utils::{
-    gen_mdns_endpoint_info, gen_mdns_name, gen_self_share_mdns_endpoint_info, DeviceType,
-};
+use crate::utils::{gen_mdns_endpoint_info, gen_mdns_name, DeviceType};
 
 const INNER_NAME: &str = "MDnsServer";
 const TICK_INTERVAL: Duration = Duration::from_secs(60);
@@ -23,8 +20,6 @@ pub enum Visibility {
     Visible = 0,
     Invisible = 1,
     Temporarily = 2,
-    /// Only visible to personal devices linked via Google / paired certificates.
-    SelfShare = 3,
 }
 
 #[allow(dead_code)]
@@ -34,7 +29,6 @@ impl Visibility {
             0 => Visibility::Visible,
             1 => Visibility::Invisible,
             2 => Visibility::Temporarily,
-            3 => Visibility::SelfShare,
             _ => Visibility::Visible,
         }
     }
@@ -177,22 +171,13 @@ impl MDnsServer {
         endpoint_id: [u8; 4],
         service_port: u16,
         device_type: DeviceType,
-        visibility: Visibility,
+        _visibility: Visibility,
     ) -> Result<ServiceInfo, anyhow::Error> {
         let name = gen_mdns_name(endpoint_id);
         let device_name = crate::get_device_name();
         let hostname = sys_metrics::host::get_hostname().unwrap_or_else(|_| device_name.clone());
-        let endpoint_info = if visibility == Visibility::SelfShare {
-            if let Some(enc_id) = GLOBAL_CERT_MANAGER.next_self_share_advertisement_identity() {
-                info!("MDnsServer: broadcasting SelfShare (encrypted personal device) record");
-                gen_self_share_mdns_endpoint_info(device_type as u8, &enc_id)
-            } else {
-                gen_mdns_endpoint_info(device_type as u8, &device_name)
-            }
-        } else {
-            info!("MDnsServer: broadcasting visible record as {device_name}");
-            gen_mdns_endpoint_info(device_type as u8, &device_name)
-        };
+        info!("MDnsServer: broadcasting visible record as {device_name}");
+        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &device_name);
 
         let properties = [("n", endpoint_info)];
         let si = ServiceInfo::new(

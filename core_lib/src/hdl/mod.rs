@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use self::info::{InternalFileInfo, TransferMetadata};
-use crate::google::certs::DecryptedPublicCertificate;
 use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::utils::RemoteDeviceInfo;
 
@@ -99,12 +98,8 @@ pub struct InnerState {
     pub send_hmac_key: Option<Vec<u8>>,
     pub crypto: Option<crypto::SessionCrypto>,
 
-    /// Raw 32-byte UKEY2 auth string used by `PairedKeyEncryption` signing & verification.
+    /// Raw 32-byte UKEY2 auth string.
     pub raw_auth_token: Option<Vec<u8>>,
-    /// Decrypted personal-device certificate if resolved during discovery.
-    pub remote_cert: Option<DecryptedPublicCertificate>,
-    /// True once `PairedKeyEncryption` verified a personal device certificate.
-    pub is_personal: bool,
 
     pub text_payload: Option<TextPayloadInfo>,
     pub payload_chunk_counts: HashMap<i64, i32>,

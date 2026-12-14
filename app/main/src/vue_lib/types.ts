@@ -16,8 +16,6 @@ export interface DisplayedItem {
 	rtype?: TransferType,
 
 	isBle?: boolean,
-	isPersonal?: boolean,
-	accountName?: string,
 
 	state?: State,
 	pin_code?: string,
@@ -34,14 +32,12 @@ export const visibilityToNumber: { [key in Visibility]: number } = {
 	'Visible': 0,
 	'Invisible': 1,
 	'Temporarily': 2,
-	'SelfShare': 3,
 };
 
 export const numberToVisibility: { [key: number]: Visibility } = {
 	0: "Visible",
 	1: "Invisible",
 	2: "Temporarily",
-	3: "SelfShare",
 };
 
 export const autostartKey = "autostart";

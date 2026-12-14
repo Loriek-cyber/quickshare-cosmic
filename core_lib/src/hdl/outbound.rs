@@ -23,7 +23,6 @@ use tokio::sync::broadcast::{Receiver, Sender};
 use super::info::{InternalFileInfo, TransferMetadata};
 use super::{InnerState, State};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage, TransferType};
-use crate::google::certs::{DecryptedPublicCertificate, PairedKeyVerificationOutcome, GLOBAL_CERT_MANAGER};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
 use crate::location_nearby_connections::payload_transfer_frame::{
@@ -351,16 +350,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
     /// [`Self::send_connection_request`]. Used by the BLE send path.
     pub fn set_mediums(&mut self, mediums: Vec<i32>) {
         self.mediums = mediums;
-    }
-
-    pub fn set_remote_cert(&mut self, cert: Option<DecryptedPublicCertificate>) {
-        if cert.is_some() {
-            self.state.is_personal = true;
-            if let Some(ref mut tm) = self.state.transfer_metadata {
-                tm.is_personal = Some(true);
-            }
-        }
-        self.state.remote_cert = cert;
     }
 
     /// Abortively tear down the underlying TCP socket (SO_LINGER=0) when an
@@ -782,26 +771,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             return Err(anyhow!(format!("Connection rejected by third party",)));
         }
 
-        let signed_data = self
-            .state
-            .raw_auth_token
-            .as_deref()
-            .and_then(|t| GLOBAL_CERT_MANAGER.sign_paired_key_token(false, t))
-            .unwrap_or_else(|| gen_random(72));
-        let secret_id_hash = self
-            .state
-            .raw_auth_token
-            .as_deref()
-            .and_then(|t| GLOBAL_CERT_MANAGER.hash_auth_token_for_remote(self.state.remote_cert.as_ref(), t))
-            .unwrap_or_else(|| gen_random(6));
-
         let paired_encryption = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
             v1: Some(sharing_nearby::V1Frame {
                 r#type: Some(sharing_nearby::v1_frame::FrameType::PairedKeyEncryption.into()),
                 paired_key_encryption: Some(sharing_nearby::PairedKeyEncryptionFrame {
-                    secret_id_hash: Some(secret_id_hash),
-                    signed_data: Some(signed_data),
+                    secret_id_hash: Some(gen_random(6)),
+                    signed_data: Some(gen_random(72)),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1151,36 +1127,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             return Err(anyhow!("Missing required fields"));
         }
 
-        let pke = v1_frame.paired_key_encryption.as_ref().unwrap();
-        let (outcome, _) = match self.state.raw_auth_token.as_deref() {
-            Some(tok) => GLOBAL_CERT_MANAGER.verify_remote_paired_key(
-                false,
-                tok,
-                pke.signed_data.as_deref().unwrap_or(&[]),
-                pke.optional_signed_data.as_deref(),
-                pke.secret_id_hash.as_deref().unwrap_or(&[]),
-                self.state.remote_cert.as_ref(),
-            ),
-            None => (PairedKeyVerificationOutcome::Unable, None),
-        };
-        let status = match outcome {
-            PairedKeyVerificationOutcome::VerifiedPersonal => {
-                self.state.is_personal = true;
-                if let Some(ref mut tm) = self.state.transfer_metadata {
-                    tm.is_personal = Some(true);
-                }
-                paired_key_result_frame::Status::Success
-            }
-            PairedKeyVerificationOutcome::Failed => paired_key_result_frame::Status::Fail,
-            PairedKeyVerificationOutcome::Unable => paired_key_result_frame::Status::Unable,
-        };
-
         let paired_result = sharing_nearby::Frame {
             version: Some(sharing_nearby::frame::Version::V1.into()),
             v1: Some(sharing_nearby::V1Frame {
                 r#type: Some(sharing_nearby::v1_frame::FrameType::PairedKeyResult.into()),
                 paired_key_result: Some(sharing_nearby::PairedKeyResultFrame {
-                    status: Some(status.into()),
+                    status: Some(paired_key_result_frame::Status::Unable.into()),
                     os_type: Some(100), // LINUX
                 }),
                 ..Default::default()

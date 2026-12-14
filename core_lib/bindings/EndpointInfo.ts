@@ -5,8 +5,4 @@ export type EndpointInfo = { fullname: string, id: string, name: string | null, 
 /**
  * Present for endpoints discovered over Bluetooth (BLE L2CAP / Classic RFCOMM).
  */
-ble_addr: string | null, ble_psm: number | null, 
-/**
- * True if resolved via a Google / personal-device certificate.
- */
-is_personal: boolean | null, account_name: string | null, };
+ble_addr: string | null, ble_psm: number | null, };

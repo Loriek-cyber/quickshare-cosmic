@@ -30,8 +30,6 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 			deviceType: el.rtype ?? 'Unknown',
 			endpoint: true,
 			isBle,
-			isPersonal: Boolean(el.is_personal),
-			accountName: el.account_name ?? undefined,
 		});
 	});
 
@@ -44,7 +42,6 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 			endpoint: false,
 			rtype: el.rtype ?? undefined,
 			isBle: el.id.startsWith('ble'),
-			isPersonal: Boolean(el.meta?.is_personal),
 
 			state: el.state ?? undefined,
 			pin_code: el.meta?.pin_code ?? undefined,
@@ -203,7 +200,6 @@ async function sendInfo(vm: TauriVM, eid: string) {
 			text_payload: null,
 			total_bytes: 0 as unknown as bigint,
 			ack_bytes: 0 as unknown as bigint,
-			is_personal: ei.is_personal ?? null,
 		},
 	};
 	const existingIdx = vm.requests.findIndex((el) => el.id === ei.id);
