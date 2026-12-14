@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use bytes::Bytes;
+#[cfg(test)]
 use hmac::{Hmac, Mac};
+#[cfg(test)]
 use libaes::{AES_256_KEY_LEN, Cipher};
 use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -30,13 +32,16 @@ use crate::location_nearby_connections::payload_transfer_frame::{
 use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::ukey2_client_init::CipherCommitment;
+#[cfg(test)]
+use crate::securegcm::{GcmMetadata, Type};
 use crate::securegcm::{
-    DeviceToDeviceMessage, GcmMetadata, Type, Ukey2Alert, Ukey2ClientFinished, Ukey2ClientInit,
+    DeviceToDeviceMessage, Ukey2Alert, Ukey2ClientFinished, Ukey2ClientInit,
     Ukey2HandshakeCipher, Ukey2Message, Ukey2ServerInit, ukey2_message,
 };
+#[cfg(test)]
+use crate::securemessage::{EncScheme, Header, SigScheme};
 use crate::securemessage::{
-    EcP256PublicKey, EncScheme, GenericPublicKey, Header, HeaderAndBody, PublicKeyType,
-    SecureMessage, SigScheme,
+    EcP256PublicKey, GenericPublicKey, HeaderAndBody, PublicKeyType, SecureMessage,
 };
 use crate::sharing_nearby::{
     FileMetadata, IntroductionFrame, file_metadata, paired_key_result_frame,
@@ -47,6 +52,7 @@ use crate::utils::{
 };
 use crate::{DEVICE_NAME, location_nearby_connections, sharing_nearby};
 
+#[cfg(test)]
 type HmacSha256 = Hmac<Sha256>;
 
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
@@ -85,37 +91,24 @@ pub(crate) fn tcp_unsent_bytes(_tcp: &TcpStream) -> Option<usize> {
     None
 }
 
-/// Configure TCP socket options matching Google Nearby Connections
-/// (`TCP_NODELAY`, `SO_KEEPALIVE`, and 512 KiB send/receive buffers).
+/// Configure TCP socket options for high-throughput Nearby Connections transfers
+/// (`TCP_NODELAY` and `SO_KEEPALIVE`). Intentionally leaves `SO_SNDBUF` and
+/// `SO_RCVBUF` unlocked so the Linux kernel's TCP dynamic buffer autotuning
+/// scales the window to match the link's Bandwidth-Delay Product (BDP).
 #[cfg(target_os = "linux")]
 pub(crate) fn configure_tcp_socket(tcp: &TcpStream) {
     use std::os::fd::AsRawFd;
     let _ = tcp.set_nodelay(true);
     let fd = tcp.as_raw_fd();
     let one: libc::c_int = 1;
-    let buf_size: libc::c_int = 512 * 1024;
-    // SAFETY: Valid fd for the lifetime of `tcp`, passing properly initialized
-    // `c_int` values of matching size.
+    // SAFETY: Valid fd for the lifetime of `tcp`, passing a properly initialized
+    // `c_int` of matching size.
     unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_KEEPALIVE,
             (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&buf_size as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&buf_size as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
@@ -510,18 +503,58 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         let meta_exp = std::env::var("PACKET_SEND_META")
             .ok()
             .map(|v| v.to_ascii_lowercase());
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let (supports_5_ghz, supports_6_ghz, sta_channels) = {
+            let caps = crate::hdl::wifi_capabilities();
+            (caps.supports_5_ghz, caps.supports_6_ghz, caps.sta_channels.clone())
+        };
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let (supports_5_ghz, supports_6_ghz, sta_channels): (bool, bool, Vec<i32>) =
+            (true, false, Vec::new());
+
+        let available_channels = (!sta_channels.is_empty()).then(|| {
+            location_nearby_connections::AvailableChannels {
+                channels: sta_channels.clone(),
+            }
+        });
+        let wifi_direct_cli_usable_channels = (!sta_channels.is_empty()).then(|| {
+            location_nearby_connections::WifiDirectCliUsableChannels {
+                channels: sta_channels.clone(),
+            }
+        });
+        let wifi_lan_usable_channels = (!sta_channels.is_empty()).then(|| {
+            location_nearby_connections::WifiLanUsableChannels {
+                channels: sta_channels.clone(),
+            }
+        });
+        let wifi_hotspot_sta_usable_channels = (!sta_channels.is_empty()).then(|| {
+            location_nearby_connections::WifiHotspotStaUsableChannels {
+                channels: sta_channels,
+            }
+        });
+
         let medium_metadata = match meta_exp.as_deref() {
             Some("plain") => None,
             Some("norole") => Some(location_nearby_connections::MediumMetadata {
-                supports_5_ghz: Some(true),
+                supports_5_ghz: Some(supports_5_ghz),
+                supports_6_ghz: Some(supports_6_ghz),
                 ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
                 ap_frequency: Some(-1),
+                available_channels,
+                wifi_direct_cli_usable_channels,
+                wifi_lan_usable_channels,
+                wifi_hotspot_sta_usable_channels,
                 ..Default::default()
             }),
             _ => Some(location_nearby_connections::MediumMetadata {
-                supports_5_ghz: Some(true),
+                supports_5_ghz: Some(supports_5_ghz),
+                supports_6_ghz: Some(supports_6_ghz),
                 ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
                 ap_frequency: Some(-1),
+                available_channels,
+                wifi_direct_cli_usable_channels,
+                wifi_lan_usable_channels,
+                wifi_hotspot_sta_usable_channels,
                 medium_role: Some(location_nearby_connections::MediumRole {
                     support_wifi_direct_group_owner: Some(true),
                     support_wifi_direct_group_client: Some(true),
@@ -558,6 +591,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                     // ourselves (the dynamic role switch it uses when there is
                     // no shared LAN — the Quick Share for Windows path).
                     medium_metadata,
+                    keep_alive_interval_millis: Some(5000),
+                    keep_alive_timeout_millis: Some(30000),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -782,22 +817,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         &mut self,
         smsg: &SecureMessage,
     ) -> Result<(), anyhow::Error> {
-        let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
-        hmac.update(&smsg.header_and_body);
-        if hmac.verify_slice(&smsg.signature).is_err() {
-            return Err(anyhow!("hmac!=signature"));
-        }
+        let crypto = self
+            .state
+            .crypto
+            .as_ref()
+            .ok_or_else(|| anyhow!("session crypto not initialized"))?;
+        crypto.verify_hmac(&smsg.header_and_body, &smsg.signature)?;
 
-        let header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
+        let mut header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
+        let iv: [u8; 16] = header_and_body
+            .header
+            .iv()
+            .try_into()
+            .map_err(|_| anyhow!("invalid IV length"))?;
+        let dec_len = crypto.decrypt_cbc_pkcs7_in_place(&iv, &mut header_and_body.body)?;
 
-        let msg_data = header_and_body.body;
-        let key = self.state.decrypt_key.as_ref().unwrap();
-
-        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
-        cipher.set_auto_padding(true);
-        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &msg_data);
-
-        let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
+        let d2d_msg = DeviceToDeviceMessage::decode(&header_and_body.body[..dec_len])?;
 
         let seq = self.get_client_seq_inc().await;
         if d2d_msg.sequence_number() != seq {
@@ -1385,17 +1420,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 return Err(e.into());
             }
         };
-        let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
-        hmac.update(&smsg.header_and_body);
-        if hmac.verify_slice(&smsg.signature).is_err() {
-            return Err(anyhow!("hmac!=signature"));
-        }
-        let header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
-        let key = self.state.decrypt_key.as_ref().unwrap();
-        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
-        cipher.set_auto_padding(true);
-        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &header_and_body.body);
-        let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
+        let crypto = self
+            .state
+            .crypto
+            .as_ref()
+            .ok_or_else(|| anyhow!("session crypto not initialized"))?;
+        crypto.verify_hmac(&smsg.header_and_body, &smsg.signature)?;
+        let mut header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
+        let iv: [u8; 16] = header_and_body
+            .header
+            .iv()
+            .try_into()
+            .map_err(|_| anyhow!("invalid IV length"))?;
+        let dec_len = crypto.decrypt_cbc_pkcs7_in_place(&iv, &mut header_and_body.body)?;
+        let d2d_msg = DeviceToDeviceMessage::decode(&header_and_body.body[..dec_len])?;
 
         let seq = self.get_client_seq_inc().await;
         if d2d_msg.sequence_number() != seq {
@@ -1649,6 +1687,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                     &password,
                                     &gateway,
                                     port as u16,
+                                    freq,
                                 )
                                 .await;
                             #[cfg(not(all(feature = "experimental", target_os = "linux")))]
@@ -1734,8 +1773,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         password: &str,
         gateway: &str,
         port: u16,
+        frequency: i32,
     ) -> Result<bool, anyhow::Error> {
-        let guard = match crate::hdl::join_wifi(ssid, password).await {
+        let guard = match crate::hdl::join_wifi(ssid, password, frequency).await {
             Ok(g) => g,
             Err(e) => {
                 warn!("BWU(send): couldn't join '{ssid}' ({e}); reporting UPGRADE_FAILURE");
@@ -2417,14 +2457,149 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         use location_nearby_connections::payload_transfer_frame::control_message::EventType as CtrlEvent;
         use location_nearby_connections::v1_frame::FrameType;
 
+        enum PrefetchedChunk {
+            Data {
+                file_id: i64,
+                header_idx: usize,
+                offset: i64,
+                index: i32,
+                buf: Vec<u8>,
+            },
+            LastChunk {
+                file_id: i64,
+                header_idx: usize,
+                total_size: i64,
+                index: i32,
+            },
+            Error(anyhow::Error),
+        }
+
+        struct FileJob {
+            file_id: i64,
+            file_url: std::path::PathBuf,
+            file: Option<File>,
+            bytes_transferred: i64,
+            total_size: i64,
+        }
+
+        let mut preencoded_headers: Vec<Vec<u8>> = Vec::with_capacity(ids.len());
+        let mut jobs: Vec<FileJob> = Vec::with_capacity(ids.len());
+        for fid in ids {
+            let Some(curr_state) = self.state.transferred_files.get_mut(&fid) else {
+                continue;
+            };
+            let file_name = curr_state
+                .file_url
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            preencoded_headers.push(crate::hdl::crypto::preencode_file_payload_header(
+                fid,
+                curr_state.total_size,
+                file_name.as_deref(),
+            ));
+            jobs.push(FileJob {
+                file_id: fid,
+                file_url: curr_state.file_url.clone(),
+                file: curr_state.file.take(),
+                bytes_transferred: curr_state.bytes_transferred,
+                total_size: curr_state.total_size,
+            });
+        }
+
+        // Stage 1 (Disk Prefetcher): read file chunks on a dedicated blocking
+        // thread using a bounded pool of reusable buffers so disk I/O never
+        // stalls the async crypto/network loop.
+        const POOL_SIZE: usize = 8;
+        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<PrefetchedChunk>(POOL_SIZE);
+        let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            let _ = free_tx.try_send(Vec::with_capacity(payload_buf_len));
+        }
+
+        let reader_handle = tokio::task::spawn_blocking(move || {
+            for (header_idx, job) in jobs.into_iter().enumerate() {
+                let mut offset = job.bytes_transferred;
+                let mut chunk_index: i32 = 0;
+
+                if offset < job.total_size {
+                    let Some(mut file) = job.file else {
+                        warn!("File {} handle missing; skipping", job.file_id);
+                        continue;
+                    };
+
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::fd::AsRawFd;
+                        // SAFETY: Valid open fd; advisory hint only.
+                        unsafe {
+                            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+                        }
+                    }
+
+                    while offset < job.total_size {
+                        let Some(mut buf) = free_rx.blocking_recv() else {
+                            return;
+                        };
+                        let remaining = (job.total_size - offset).max(0) as usize;
+                        let to_read = remaining.min(payload_buf_len);
+                        buf.resize(to_read, 0);
+                        match file.read(&mut buf) {
+                            Ok(0) => {
+                                let _ = ready_tx.blocking_send(PrefetchedChunk::Error(anyhow!(
+                                    "unexpected EOF reading {:?} at offset {}/{} (file shrunk during transfer)",
+                                    job.file_url,
+                                    offset,
+                                    job.total_size
+                                )));
+                                return;
+                            }
+                            Ok(bytes_read) => {
+                                buf.truncate(bytes_read);
+                                let idx = chunk_index;
+                                chunk_index = chunk_index.saturating_add(1);
+                                let chunk_offset = offset;
+                                offset += bytes_read as i64;
+                                if ready_tx
+                                    .blocking_send(PrefetchedChunk::Data {
+                                        file_id: job.file_id,
+                                        header_idx,
+                                        offset: chunk_offset,
+                                        index: idx,
+                                        buf,
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = ready_tx.blocking_send(PrefetchedChunk::Error(e.into()));
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // Emit final empty lastChunk (flags=1) for this file.
+                if ready_tx
+                    .blocking_send(PrefetchedChunk::LastChunk {
+                        file_id: job.file_id,
+                        header_idx,
+                        total_size: job.total_size,
+                        index: chunk_index,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+
         let socket = self.socket.take().ok_or_else(|| anyhow!("socket closed"))?;
         let (mut rd, mut wr) = tokio::io::split(socket);
 
-        let mut ids_iter = ids.into_iter();
-        let mut current_file_id: Option<i64> = None;
-        let mut chunk_index: i32 = 0;
-
-        let mut tx_buf: Vec<u8> = Vec::new();
+        let mut d2d_scratch: Vec<u8> = Vec::with_capacity(payload_buf_len + 256);
+        let mut tx_buf: Vec<u8> = Vec::with_capacity(payload_buf_len + 512);
         let mut tx_pos: usize = 0;
         // Metadata for the frame currently being written: `(file_id, data_bytes, is_last_chunk)`
         let mut tx_chunk_meta: Option<(i64, i64, bool)> = None;
@@ -2484,137 +2659,76 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                 ..Default::default()
                             }),
                         };
-                        tx_buf = self.encode_offline_wire_frame(&ack_frame).await?;
+                        self.encode_offline_wire_frame_into(&ack_frame, &mut d2d_scratch, &mut tx_buf)
+                            .await?;
                         tx_pos = 0;
                         write_deadline = tokio::time::Instant::now() + CHUNK_WRITE_TIMEOUT;
                     } else {
-                        // Priority 2: read and encode the next file chunk (or lastChunk).
-                        let fid = match current_file_id {
-                            Some(id) => id,
-                            None => match ids_iter.next() {
-                                Some(next_id) => {
-                                    current_file_id = Some(next_id);
-                                    chunk_index = 0;
-                                    next_id
-                                }
-                                None => break, // All files & lastChunks completely written!
-                            },
+                        // Priority 2: pull the next prefetched file chunk and encode in-place.
+                        let Some(next_chunk) = ready_rx.recv().await else {
+                            break; // All files & lastChunks completely written!
+                        };
+                        let seq = if self.plaintext_channel {
+                            0
+                        } else {
+                            self.get_server_seq_inc().await
+                        };
+                        let crypto = if self.plaintext_channel {
+                            None
+                        } else {
+                            Some(
+                                self.state
+                                    .crypto
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("session crypto not initialized"))?,
+                            )
                         };
 
-                        let (file_url, bytes_transferred, total_size, data_chunk) = {
-                            let Some(curr_state) = self.state.transferred_files.get(&fid) else {
-                                current_file_id = None;
-                                continue;
-                            };
-
-                            if curr_state.bytes_transferred >= curr_state.total_size {
-                                (
-                                    curr_state.file_url.clone(),
-                                    curr_state.bytes_transferred,
-                                    curr_state.total_size,
-                                    None,
-                                )
-                            } else {
-                                let Some(mut file_ref) = curr_state.file.as_ref() else {
-                                    warn!("File {fid} handle missing; skipping");
-                                    current_file_id = None;
-                                    continue;
-                                };
-                                let remaining = (curr_state.total_size - curr_state.bytes_transferred)
-                                    .max(0) as usize;
-                                let to_read = remaining.min(payload_buf_len);
-                                let mut buffer = vec![0u8; to_read];
-                                let bytes_read = file_ref.read(&mut buffer)?;
-                                if bytes_read == 0 {
-                                    return Err(anyhow!(
-                                        "unexpected EOF reading {:?} at offset {}/{} (file shrunk during transfer)",
-                                        curr_state.file_url,
-                                        curr_state.bytes_transferred,
-                                        curr_state.total_size
-                                    ));
-                                }
-                                buffer.truncate(bytes_read);
-                                (
-                                    curr_state.file_url.clone(),
-                                    curr_state.bytes_transferred,
-                                    curr_state.total_size,
-                                    Some(buffer),
-                                )
+                        match next_chunk {
+                            PrefetchedChunk::Error(e) => return Err(e),
+                            PrefetchedChunk::Data {
+                                file_id,
+                                header_idx,
+                                offset,
+                                index,
+                                buf,
+                            } => {
+                                let body_len = buf.len() as i64;
+                                tx_chunk_meta = Some((file_id, body_len, false));
+                                crate::hdl::crypto::encode_file_chunk_wire_into(
+                                    crypto,
+                                    seq,
+                                    &preencoded_headers[header_idx],
+                                    offset,
+                                    0,
+                                    index,
+                                    &buf,
+                                    &mut d2d_scratch,
+                                    &mut tx_buf,
+                                );
+                                // Recycle buffer immediately back to the disk prefetcher
+                                let _ = free_tx.try_send(buf);
                             }
-                        };
-
-                        let payload_header = PayloadHeader {
-                            id: Some(fid),
-                            r#type: Some(payload_header::PayloadType::File.into()),
-                            total_size: Some(total_size),
-                            is_sensitive: Some(false),
-                            file_name: file_url
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned()),
-                            parent_folder: Some(String::new()),
-                            ..Default::default()
-                        };
-
-                        let wrapper = match data_chunk {
-                            Some(body) => {
-                                let body_len = body.len() as i64;
-                                let idx = chunk_index;
-                                chunk_index = chunk_index.saturating_add(1);
-                                tx_chunk_meta = Some((fid, body_len, false));
-                                location_nearby_connections::OfflineFrame {
-                                    version: Some(
-                                        location_nearby_connections::offline_frame::Version::V1
-                                            .into(),
-                                    ),
-                                    v1: Some(location_nearby_connections::V1Frame {
-                                        r#type: Some(FrameType::PayloadTransfer.into()),
-                                        payload_transfer: Some(PayloadTransferFrame {
-                                            packet_type: Some(PacketType::Data.into()),
-                                            payload_chunk: Some(PayloadChunk {
-                                                offset: Some(bytes_transferred),
-                                                flags: Some(0),
-                                                body: Some(body),
-                                                index: Some(idx),
-                                                ..Default::default()
-                                            }),
-                                            payload_header: Some(payload_header),
-                                            ..Default::default()
-                                        }),
-                                        ..Default::default()
-                                    }),
-                                }
+                            PrefetchedChunk::LastChunk {
+                                file_id,
+                                header_idx,
+                                total_size,
+                                index,
+                            } => {
+                                tx_chunk_meta = Some((file_id, 0, true));
+                                crate::hdl::crypto::encode_file_chunk_wire_into(
+                                    crypto,
+                                    seq,
+                                    &preencoded_headers[header_idx],
+                                    total_size,
+                                    1, // lastChunk
+                                    index,
+                                    &[],
+                                    &mut d2d_scratch,
+                                    &mut tx_buf,
+                                );
                             }
-                            None => {
-                                // Send final empty lastChunk (flags=1) and advance to next file.
-                                let idx = chunk_index;
-                                current_file_id = None;
-                                tx_chunk_meta = Some((fid, 0, true));
-                                location_nearby_connections::OfflineFrame {
-                                    version: Some(
-                                        location_nearby_connections::offline_frame::Version::V1
-                                            .into(),
-                                    ),
-                                    v1: Some(location_nearby_connections::V1Frame {
-                                        r#type: Some(FrameType::PayloadTransfer.into()),
-                                        payload_transfer: Some(PayloadTransferFrame {
-                                            packet_type: Some(PacketType::Data.into()),
-                                            payload_chunk: Some(PayloadChunk {
-                                                offset: Some(total_size),
-                                                flags: Some(1), // lastChunk
-                                                body: Some(vec![]),
-                                                index: Some(idx),
-                                                ..Default::default()
-                                            }),
-                                            payload_header: Some(payload_header),
-                                            ..Default::default()
-                                        }),
-                                        ..Default::default()
-                                    }),
-                                }
-                            }
-                        };
-
-                        tx_buf = self.encode_offline_wire_frame(&wrapper).await?;
+                        }
                         tx_pos = 0;
                         write_deadline = tokio::time::Instant::now() + CHUNK_WRITE_TIMEOUT;
                     }
@@ -2753,6 +2867,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
         .await;
 
+        // Drop channels first so the disk prefetcher exits immediately if still running.
+        drop(ready_rx);
+        drop(free_tx);
+        let _ = reader_handle.await;
+
         // Always reassemble the socket before returning.
         self.socket = Some(rd.unsplit(wr));
 
@@ -2853,6 +2972,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                             if cm.event() == CtrlEvent::PayloadError {
                                 self.abort_transport();
                                 return Err(anyhow!("peer reported PAYLOAD_ERROR during close-wait"));
+                            }
+                            if cm.event() == CtrlEvent::PayloadReceivedAck {
+                                debug!("peer sent PAYLOAD_RECEIVED_ACK during close-wait");
+                                return Ok(true);
                             }
                         }
                     } else if let (Some(hdr), Some(chk)) =
@@ -3101,12 +3224,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         let server_key = hkdf_extract_expand(&key_salt, &d2d_server, "ENC:2".as_bytes(), 32)?;
         let server_hmac_key = hkdf_extract_expand(&key_salt, &d2d_server, "SIG:1".as_bytes(), 32)?;
 
+        let session_crypto = crate::hdl::crypto::SessionCrypto::new(
+            &client_key,
+            &client_hmac_key,
+            &server_key,
+            &server_hmac_key,
+        )?;
+
         self.update_state(
             |e| {
                 e.decrypt_key = Some(server_key);
                 e.recv_hmac_key = Some(server_hmac_key);
                 e.encrypt_key = Some(client_key);
                 e.send_hmac_key = Some(client_hmac_key);
+                e.crypto = Some(session_crypto);
                 e.raw_auth_token = Some(auth_string.clone());
                 e.pin_code = Some(to_four_digit_string(&auth_string));
                 e.encryption_done = true;
@@ -3217,57 +3348,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         &mut self,
         frame: &OfflineFrame,
     ) -> Result<Vec<u8>, anyhow::Error> {
-        let payload = if self.plaintext_channel {
-            frame.encode_to_vec()
-        } else {
-            let d2d_msg = DeviceToDeviceMessage {
-                sequence_number: Some(self.get_server_seq_inc().await),
-                message: Some(frame.encode_to_vec()),
-            };
-
-            let key = self.state.encrypt_key.as_ref().unwrap();
-            let msg_data = d2d_msg.encode_to_vec();
-            let iv = gen_random(16);
-
-            let mut cipher = Cipher::new_256(&key[..AES_256_KEY_LEN].try_into().unwrap());
-            cipher.set_auto_padding(true);
-            let encrypted = cipher.cbc_encrypt(&iv, &msg_data);
-
-            let hb = HeaderAndBody {
-                body: encrypted,
-                header: Header {
-                    encryption_scheme: EncScheme::Aes256Cbc.into(),
-                    signature_scheme: SigScheme::HmacSha256.into(),
-                    iv: Some(iv),
-                    public_metadata: Some(
-                        GcmMetadata {
-                            r#type: Type::DeviceToDeviceMessage.into(),
-                            version: Some(1),
-                        }
-                        .encode_to_vec(),
-                    ),
-                    ..Default::default()
-                },
-            };
-
-            let hb_bytes = hb.encode_to_vec();
-            let mut hmac =
-                HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-            hmac.update(&hb_bytes);
-            let result = hmac.finalize();
-
-            let smsg = SecureMessage {
-                header_and_body: hb_bytes,
-                signature: result.into_bytes().to_vec(),
-            };
-            smsg.encode_to_vec()
-        };
-
-        let length = payload.len();
-        let mut wire = Vec::with_capacity(length + 4);
-        wire.extend_from_slice(&(length as u32).to_be_bytes());
-        wire.extend_from_slice(&payload);
+        let mut wire = Vec::new();
+        let mut scratch = Vec::new();
+        self.encode_offline_wire_frame_into(frame, &mut scratch, &mut wire)
+            .await?;
         Ok(wire)
+    }
+
+    async fn encode_offline_wire_frame_into(
+        &mut self,
+        frame: &OfflineFrame,
+        d2d_scratch: &mut Vec<u8>,
+        wire: &mut Vec<u8>,
+    ) -> Result<(), anyhow::Error> {
+        if self.plaintext_channel {
+            let len = frame.encoded_len();
+            wire.clear();
+            wire.reserve(4 + len);
+            wire.extend_from_slice(&(len as u32).to_be_bytes());
+            frame.encode(wire)?;
+            return Ok(());
+        }
+        let seq = self.get_server_seq_inc().await;
+        let crypto = self
+            .state
+            .crypto
+            .as_ref()
+            .ok_or_else(|| anyhow!("session crypto not initialized"))?;
+        crypto.encode_offline_frame_wire(seq, frame, d2d_scratch, wire)
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {

@@ -449,8 +449,36 @@ export default {
 						return;
 					}
 
-					if (idx !== -1) {
-						this.endpointsInfo.splice(idx, 1, ei);
+					const isBle = !ei.ip || !ei.port || ei.id.startsWith('ble://');
+					const normName = (ei.name ?? '').trim().toLowerCase();
+
+					if (isBle && normName) {
+						// Prefer Wi-Fi LAN: ignore BLE duplicate if this device is already
+						// discovered over Wi-Fi LAN.
+						const hasWifi = this.endpointsInfo.some(
+							(el) =>
+								Boolean(el.ip && el.port && !el.id.startsWith('ble://')) &&
+								(el.name ?? '').trim().toLowerCase() === normName
+						);
+						if (hasWifi) {
+							return;
+						}
+					} else if (!isBle && normName) {
+						// Wi-Fi LAN endpoint arrived: remove any older BLE-only duplicate
+						// for the same device so the user always sends over Wi-Fi LAN.
+						const bleIdx = this.endpointsInfo.findIndex(
+							(el) =>
+								(!el.ip || !el.port || el.id.startsWith('ble://')) &&
+								(el.name ?? '').trim().toLowerCase() === normName
+						);
+						if (bleIdx !== -1 && bleIdx !== idx) {
+							this.endpointsInfo.splice(bleIdx, 1);
+						}
+					}
+
+					const curIdx = this.endpointsInfo.findIndex((el) => el.id === ei.id);
+					if (curIdx !== -1) {
+						this.endpointsInfo.splice(curIdx, 1, ei);
 					} else {
 						this.endpointsInfo.push(ei);
 					}

@@ -93,6 +93,12 @@ pub async fn google_start_oauth(
         match handle.await {
             Ok(Ok(res)) => {
                 info!("Google OAuth completed for {:?}", res.email);
+                // Auto-sync personal devices right after sign-in (mirrors Windows Quick Share).
+                if let Ok(sync_client) = NearbySharingApiClient::new(GLOBAL_CERT_MANAGER.clone()) {
+                    if sync_client.account_status().has_nearby_scope {
+                        let _ = sync_client.sync_personal_devices().await;
+                    }
+                }
                 let _ = app_handle.emit("google_account_updated", &res);
             }
             Ok(Err(e)) => {
@@ -112,10 +118,14 @@ pub async fn google_start_oauth(
 pub async fn google_connect_token(token: String) -> Result<GoogleOAuthResult, String> {
     let client = NearbySharingApiClient::new(GLOBAL_CERT_MANAGER.clone())
         .map_err(|e| format!("client init error: {e}"))?;
-    client
+    let res = client
         .connect_with_bearer_token(&token)
         .await
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| format!("{e}"))?;
+    // Immediately attempt registration + public certificate download (non-fatal
+    // if the token lacks the nearbysharing-pa scope; the note is persisted).
+    let _ = client.sync_personal_devices().await;
+    Ok(res)
 }
 
 #[tauri::command]

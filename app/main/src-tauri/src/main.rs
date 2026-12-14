@@ -169,6 +169,23 @@ async fn main() -> Result<(), anyhow::Error> {
 
             spawn_receiver_tasks(app.app_handle());
             localsend::spawn_localsend_server(app.app_handle().clone());
+            // Background Google certificate scheduler (rotates expired private certs,
+            // prunes expired public certs, and refreshes personal devices every 6h).
+            let cert_app_handle = app.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let mut interval =
+                    tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60));
+                loop {
+                    interval.tick().await;
+                    if let Ok(client) = rqs_lib::NearbySharingApiClient::new(
+                        rqs_lib::google::certs::GLOBAL_CERT_MANAGER.clone(),
+                    ) {
+                        client.run_maintenance_tick().await;
+                        let _ = cert_app_handle.emit("google_account_updated", ());
+                    }
+                }
+            });
             Ok(())
         })
         .on_window_event(handle_window_event)

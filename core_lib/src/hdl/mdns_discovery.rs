@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
@@ -102,15 +101,11 @@ impl MDnsDiscovery {
 
                                     let ip_port = format!("{ip}:{port}");
                                     let fullname = info.get_fullname().to_string();
-                                    if !ctk.is_cancelled()
-                                        && tokio::time::timeout(
-                                            std::time::Duration::from_secs(3),
-                                            TcpStream::connect(&ip_port),
-                                        )
-                                        .await
-                                        .is_ok_and(|r| r.is_ok())
-                                        && !ctk.is_cancelled()
-                                    {
+                                    // Do NOT open/close a probe TcpStream to Android's Nearby
+                                    // port: Android treats a bare TCP connect+close as an
+                                    // incoming connection failure. Trust the resolved LAN record
+                                    // directly (already filtered by `is_not_self_ip`).
+                                    if !ctk.is_cancelled() {
                                         let ei = EndpointInfo {
                                             fullname: fullname.clone(),
                                             id: ip_port,

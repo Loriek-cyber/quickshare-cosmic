@@ -518,6 +518,8 @@ pub struct PersistedGoogleState {
     pub last_sync_note: Option<String>,
     pub registered_with_google: bool,
     #[serde(default)]
+    pub token_has_nearby_scope: bool,
+    #[serde(default)]
     pub private_certs: Vec<PrivateCertificate>,
     #[serde(default)]
     pub public_certs: Vec<StoredPublicCertificate>,
@@ -808,6 +810,22 @@ impl CertificateManager {
             guard.public_certs.len() != before
         };
         if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes expired remote public certificates (mirrors Windows Nearby
+    /// Sharing's `RemoveExpiredPublicCertificates` scheduler).
+    pub fn remove_expired_public_certificates(&self) -> Result<usize, anyhow::Error> {
+        let now = now_unix_secs();
+        let removed = {
+            let mut guard = self.state.write().unwrap();
+            let before = guard.public_certs.len();
+            guard.public_certs.retain(|c| c.is_valid_at(now));
+            before.saturating_sub(guard.public_certs.len())
+        };
+        if removed > 0 {
             self.save()?;
         }
         Ok(removed)

@@ -38,6 +38,7 @@ mod hotspot;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use hotspot::*;
 
+pub(crate) mod crypto;
 mod inbound;
 pub use inbound::*;
 pub(crate) mod info;
@@ -96,6 +97,7 @@ pub struct InnerState {
     pub recv_hmac_key: Option<Vec<u8>>,
     pub encrypt_key: Option<Vec<u8>>,
     pub send_hmac_key: Option<Vec<u8>>,
+    pub crypto: Option<crypto::SessionCrypto>,
 
     /// Raw 32-byte UKEY2 auth string used by `PairedKeyEncryption` signing & verification.
     pub raw_auth_token: Option<Vec<u8>>,

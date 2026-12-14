@@ -223,6 +223,112 @@ pub async fn read_frame_resumable<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Cancel-safe, zero-allocation buffered frame reader for steady-state file
+/// reception (when no socket swap/BWU is pending). Reads up to 512 KiB per
+/// `read()` syscall to cut kernel transitions by ~8x compared to per-frame
+/// 4-byte + payload reads.
+#[derive(Debug)]
+pub struct BufferedFrameReader {
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+    /// Partial frame header (0..4 bytes) if a read was cancelled mid-header.
+    hdr: [u8; 4],
+    hdr_have: usize,
+    /// Expected payload length once `hdr_have == 4`.
+    expected_len: Option<usize>,
+}
+
+impl Default for BufferedFrameReader {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            end: 0,
+            hdr: [0u8; 4],
+            hdr_have: 0,
+            expected_len: None,
+        }
+    }
+}
+
+impl BufferedFrameReader {
+    const BUF_CAP: usize = 512 * 1024;
+
+    /// Read one complete frame payload into `out` (reusing `out`'s capacity).
+    /// Cancel-safe: if dropped mid-frame inside `tokio::select!`, calling again
+    /// with the same `out` resumes cleanly without losing bytes.
+    pub async fn read_frame_into<S: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        socket: &mut S,
+        out: &mut Vec<u8>,
+        max_frame_len: usize,
+    ) -> Result<(), anyhow::Error> {
+        if self.buf.is_empty() {
+            self.buf.resize(Self::BUF_CAP, 0);
+        }
+
+        loop {
+            if let Some(len) = self.expected_len {
+                let need = len.saturating_sub(out.len());
+                if need == 0 {
+                    self.hdr_have = 0;
+                    self.expected_len = None;
+                    return Ok(());
+                }
+                let avail = self.end - self.pos;
+                if avail > 0 {
+                    let take = avail.min(need);
+                    out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                    self.pos += take;
+                    if out.len() == len {
+                        self.hdr_have = 0;
+                        self.expected_len = None;
+                        return Ok(());
+                    }
+                    continue;
+                }
+            } else {
+                // Need 4-byte BE length header
+                while self.hdr_have < 4 {
+                    let avail = self.end - self.pos;
+                    if avail == 0 {
+                        break;
+                    }
+                    let take = avail.min(4 - self.hdr_have);
+                    self.hdr[self.hdr_have..self.hdr_have + take]
+                        .copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                    self.pos += take;
+                    self.hdr_have += take;
+                }
+                if self.hdr_have == 4 {
+                    let len = u32::from_be_bytes(self.hdr) as usize;
+                    if len == 0 || len > max_frame_len {
+                        error!("Message length invalid: {len}");
+                        self.hdr_have = 0;
+                        return Err(anyhow!("bad frame length {len}"));
+                    }
+                    out.clear();
+                    if out.capacity() < len {
+                        out.reserve(len);
+                    }
+                    self.expected_len = Some(len);
+                    continue;
+                }
+            }
+
+            // Refill stream buffer with a single large read syscall
+            self.pos = 0;
+            self.end = 0;
+            let n = socket.read(&mut self.buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            self.end = n;
+        }
+    }
+}
+
 pub fn gen_ecdsa_keypair() -> (SecretKey, PublicKey) {
     let secret_key = SecretKey::random(&mut OsRng);
     let public_key = secret_key.public_key();

@@ -78,7 +78,7 @@ const emit = defineEmits([
 	'setAutoClearMinutes'
 ]);
 
-const activeTab = ref<'general' | 'google' | 'themes' | 'trusted' | 'uri'>('general');
+const activeTab = ref<'general' | 'bluetooth' | 'google' | 'themes' | 'trusted' | 'uri'>('general');
 const newDeviceName = ref('');
 
 // Google Account, Personal Devices & Bluetooth status state
@@ -88,10 +88,11 @@ const googleBusy = ref(false);
 const googleMsg = ref<string | null>(null);
 const oauthClientId = ref('');
 const oauthClientSecret = ref('');
-const requestNearbyScope = ref(false);
+const requestNearbyScope = ref(true);
 const bearerToken = ref('');
 const importCertBundle = ref('');
 const showAuthAdvanced = ref(false);
+const showManualCerts = ref(false);
 
 async function refreshGoogleAndBt() {
 	try {
@@ -121,11 +122,12 @@ watch(
 
 async function startGoogleOAuth() {
 	if (!oauthClientId.value.trim()) {
-		googleMsg.value = 'Inserisci un Google OAuth Client ID (o usa un Bearer token).';
+		showAuthAdvanced.value = true;
+		googleMsg.value = 'Configura una sola volta il tuo Google OAuth Client ID nelle opzioni avanzate qui sotto (oppure incolla un Bearer token).';
 		return;
 	}
 	googleBusy.value = true;
-	googleMsg.value = 'Apertura browser per accesso Google…';
+	googleMsg.value = 'Apertura pagina di accesso Google nel browser…';
 	try {
 		await invoke<string>('google_start_oauth', {
 			config: {
@@ -134,7 +136,7 @@ async function startGoogleOAuth() {
 				request_nearby_scope: requestNearbyScope.value,
 			}
 		});
-		googleMsg.value = 'Completa il login nella finestra del browser.';
+		googleMsg.value = 'Completa il login nella pagina Google aperta nel browser.';
 	} catch (e) {
 		googleMsg.value = `Errore OAuth: ${e}`;
 	} finally {
@@ -266,11 +268,12 @@ function onAutoClearInput(e: Event) {
 			</div>
 
 			<!-- Tabs -->
-			<div class="flex flex-row gap-1 px-4 pt-3 pb-2 border-b c-border" style="background-color: var(--c-view-bg);">
+			<div class="flex flex-row flex-wrap gap-1 px-4 pt-3 pb-2 border-b c-border" style="background-color: var(--c-view-bg);">
 				<button
 					v-for="tab in [
 						{ id: 'general', label: 'App' },
-						{ id: 'google', label: 'Bluetooth & Google' },
+						{ id: 'bluetooth', label: 'Bluetooth' },
+						{ id: 'google', label: 'Google' },
 						{ id: 'themes', label: 'Temi' },
 						{ id: 'trusted', label: 'Fidati' },
 						{ id: 'uri', label: 'Appunti & URI' }
@@ -346,22 +349,22 @@ function onAutoClearInput(e: Event) {
 					</button>
 				</template>
 
-				<!-- TAB 2: BLUETOOTH & GOOGLE PERSONAL DEVICES -->
-				<template v-else-if="activeTab === 'google'">
-					<!-- Bluetooth Hardware Card -->
+				<!-- TAB 2: BLUETOOTH -->
+				<template v-else-if="activeTab === 'bluetooth'">
 					<div
-						class="rounded-xl px-3.5 py-3 border c-border flex items-center justify-between gap-3"
+						class="rounded-xl px-4 py-3.5 border c-border flex items-center justify-between gap-3"
 						style="background-color: var(--c-view-bg);">
 						<div class="min-w-0">
 							<div class="text-sm font-medium flex items-center gap-2">
-								<span>Quick Share Bluetooth (BLE / L2CAP / RFCOMM)</span>
+								<span>Adattatore Bluetooth Quick Share</span>
 								<span
 									class="inline-block w-2 h-2 rounded-full"
 									:style="{ backgroundColor: btStatus?.available ? 'var(--c-success)' : 'var(--c-error)' }" />
 							</div>
-							<div class="text-xs c-muted mt-0.5 truncate">
+							<div class="text-xs c-muted mt-1">
 								<template v-if="btStatus?.available">
-									Adattatore {{ btStatus.adapter_name }} ({{ btStatus.address || 'MAC sconosciuto' }}) — Rilevamento e upgrade Wi-Fi attivi
+									Interfaccia <span class="font-mono">{{ btStatus.adapter_name }}</span>
+									({{ btStatus.address || 'MAC sconosciuto' }})
 								</template>
 								<template v-else>
 									{{ btStatus?.error || 'Controllo adattatore Bluetooth…' }}
@@ -373,74 +376,107 @@ function onAutoClearInput(e: Event) {
 						</button>
 					</div>
 
-					<!-- Google Account & Personal Devices Card -->
 					<div
-						class="rounded-xl px-3.5 py-3 border c-border flex flex-col gap-2.5"
+						class="rounded-xl px-4 py-3 border c-border flex flex-col gap-1.5 text-xs c-muted"
 						style="background-color: var(--c-view-bg);">
-						<div class="flex items-center justify-between gap-2">
-							<div>
-								<div class="text-sm font-medium">Account Google & Dispositivi Personali</div>
-								<div class="text-xs c-muted">
-									ID dispositivo: <span class="font-mono">{{ googleInfo?.device_id || '…' }}</span>
-									· Certificati locali: {{ googleInfo?.local_cert_count ?? 0 }}
+						<div class="text-sm font-medium" style="color: var(--c-fg);">
+							Protocolli attivi
+						</div>
+						<p>• Rilevamento BLE (Fast Initiation 0xFE2C / Quick Share 0xFEF3)</p>
+						<p>• Canale L2CAP CoC + GATT / RFCOMM con upgrade automatico a Wi-Fi LAN / Hotspot 5 GHz</p>
+						<p>• Soppressione automatica della scansione BLE durante i trasferimenti ad alta banda</p>
+					</div>
+				</template>
+
+				<!-- TAB 3: GOOGLE ACCOUNT & PERSONAL DEVICES (Windows Quick Share style) -->
+				<template v-else-if="activeTab === 'google'">
+					<!-- Sign-in / Connected Account Card -->
+					<div
+						class="rounded-xl px-4 py-4 border c-border flex flex-col gap-3"
+						style="background-color: var(--c-view-bg);">
+						<template v-if="googleInfo?.connected">
+							<div class="flex items-center justify-between gap-3">
+								<div class="flex items-center gap-3 min-w-0">
+									<img
+										v-if="googleInfo.avatar_url"
+										:src="googleInfo.avatar_url"
+										alt="Avatar"
+										class="w-10 h-10 rounded-full object-cover shrink-0 border c-border">
+									<div
+										v-else
+										class="w-10 h-10 rounded-full flex items-center justify-center font-semibold text-sm shrink-0"
+										style="background-color: var(--c-accent); color: var(--c-accent-fg);">
+										{{ (googleInfo.name || googleInfo.email || 'G').charAt(0).toUpperCase() }}
+									</div>
+									<div class="min-w-0">
+										<div class="text-sm font-semibold truncate flex items-center gap-2">
+											<span>{{ googleInfo.name || 'Account Google' }}</span>
+											<span
+												v-if="googleInfo.registered_with_google"
+												class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+												style="background-color: var(--c-success); color: #000;">
+												Sincronizzato
+											</span>
+										</div>
+										<div class="text-xs c-muted truncate">
+											{{ googleInfo.email || 'Connesso via OAuth' }}
+										</div>
+										<div class="text-[11px] c-muted mt-0.5">
+											ID PC: <span class="font-mono">{{ googleInfo.device_id }}</span> · Certificati: {{ googleInfo.local_cert_count }}
+										</div>
+									</div>
+								</div>
+								<div class="flex gap-1.5 shrink-0">
+									<button
+										type="button"
+										class="btn btn-primary !h-8 !min-h-0 !px-3 !text-xs"
+										:disabled="googleBusy"
+										@click="syncGoogleDevices">
+										Sincronizza
+									</button>
+									<button
+										type="button"
+										class="btn btn-ghost !h-8 !min-h-0 !px-2.5 !text-xs"
+										:disabled="googleBusy"
+										@click="signOutGoogle">
+										Esci
+									</button>
 								</div>
 							</div>
-							<span
-								v-if="googleInfo?.registered_with_google"
-								class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
-								style="background-color: var(--c-success); color: #000;">
-								Sincronizzato
-							</span>
-						</div>
+						</template>
 
-						<div v-if="googleInfo?.connected" class="flex items-center justify-between gap-2 rounded-lg px-3 py-2 border c-border" style="background-color: var(--c-card-bg);">
-							<div class="min-w-0">
-								<div class="text-xs font-semibold truncate">{{ googleInfo.name || 'Account Google collegato' }}</div>
-								<div class="text-[11px] c-muted truncate">{{ googleInfo.email || 'Connesso via token OAuth' }}</div>
-							</div>
-							<div class="flex gap-1.5 shrink-0">
+						<template v-else>
+							<div class="flex flex-col items-center text-center gap-2.5 py-2">
+								<div class="text-sm font-semibold">
+									Accedi con il tuo Account Google
+								</div>
+								<p class="text-xs c-muted max-w-sm leading-relaxed">
+									Collega il tuo account come su Quick Share per Windows per condividere rapidamente tra i tuoi dispositivi.
+								</p>
 								<button
 									type="button"
-									class="btn btn-primary !h-7 !min-h-0 !px-2.5 !text-xs"
+									class="mt-1 inline-flex items-center justify-center gap-2.5 rounded-full px-5 py-2.5 text-xs font-semibold shadow-sm border c-border transition active:scale-95 cursor-pointer"
+									style="background-color: #ffffff; color: #1f1f1f;"
 									:disabled="googleBusy"
-									@click="syncGoogleDevices">
-									Aggiungi PC & Sincronizza
+									@click="startGoogleOAuth">
+									<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+										<path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z" />
+										<path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z" />
+										<path fill="#FBBC05" d="M5.27 14.29A7.12 7.12 0 0 1 4.9 12c0-.79.14-1.56.37-2.29V6.62H1.29A11.99 11.99 0 0 0 0 12c0 1.94.46 3.77 1.29 5.38l3.98-3.09z" />
+										<path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z" />
+									</svg>
+									<span>{{ googleBusy ? 'Apertura browser…' : 'Accedi con Google' }}</span>
 								</button>
-								<button
-									type="button"
-									class="btn btn-ghost !h-7 !min-h-0 !px-2 !text-xs"
-									:disabled="googleBusy"
-									@click="signOutGoogle">
-									Esci
-								</button>
-							</div>
-						</div>
 
-						<div v-else class="flex flex-col gap-2">
-							<div class="flex gap-1.5">
-								<input
-									v-model="bearerToken"
-									type="password"
-									placeholder="Incolla OAuth Bearer token Google (ya29.…)"
-									class="flex-1 rounded-lg px-2.5 py-1.5 text-xs border c-border focus:outline-none"
-									style="background-color: var(--c-card-bg); color: var(--c-fg);">
 								<button
 									type="button"
-									class="btn btn-primary !h-8 !min-h-0 !px-3 !text-xs shrink-0"
-									:disabled="googleBusy"
-									@click="connectGoogleToken">
-									Collega
+									class="text-[11px] c-muted underline cursor-pointer mt-1"
+									@click="showAuthAdvanced = !showAuthAdvanced">
+									{{ showAuthAdvanced ? 'Nascondi opzioni avanzate' : 'Opzioni avanzate (OAuth Client ID / Token)' }}
 								</button>
 							</div>
 
-							<button
-								type="button"
-								class="text-left text-[11px] c-muted underline cursor-pointer w-fit"
-								@click="showAuthAdvanced = !showAuthAdvanced">
-								{{ showAuthAdvanced ? 'Nascondi login browser OAuth 2.0' : 'Oppure accedi via browser con OAuth 2.0 Client ID' }}
-							</button>
-
-							<div v-if="showAuthAdvanced" class="flex flex-col gap-1.5 pt-1">
+							<div v-if="showAuthAdvanced" class="flex flex-col gap-2 pt-2 border-t c-border">
 								<input
 									v-model="oauthClientId"
 									type="text"
@@ -455,58 +491,74 @@ function onAutoClearInput(e: Event) {
 									style="background-color: var(--c-card-bg); color: var(--c-fg);">
 								<label class="flex items-center gap-2 text-[11px] c-muted cursor-pointer">
 									<input v-model="requestNearbyScope" type="checkbox">
-									<span>Richiedi scope nearbysharing-pa (solo client autorizzati Google)</span>
+									<span>Richiedi scope nearbysharing-pa</span>
 								</label>
-								<button
-									type="button"
-									class="btn btn-primary !h-8 !min-h-0 !text-xs w-fit"
-									:disabled="googleBusy"
-									@click="startGoogleOAuth">
-									Accedi con Google nel browser
-								</button>
+								<div class="flex gap-1.5 pt-1">
+									<input
+										v-model="bearerToken"
+										type="password"
+										placeholder="Oppure incolla Bearer token (ya29.…)"
+										class="flex-1 rounded-lg px-2.5 py-1.5 text-xs border c-border focus:outline-none"
+										style="background-color: var(--c-card-bg); color: var(--c-fg);">
+									<button
+										type="button"
+										class="btn !h-8 !min-h-0 !px-3 !text-xs shrink-0"
+										:disabled="googleBusy"
+										@click="connectGoogleToken">
+										Collega token
+									</button>
+								</div>
 							</div>
-						</div>
+						</template>
 
 						<p v-if="googleMsg || googleInfo?.last_sync_note" class="text-[11px] c-muted leading-snug">
 							{{ googleMsg || googleInfo?.last_sync_note }}
 						</p>
 					</div>
 
-					<!-- Personal Devices Certificates List -->
+					<!-- Personal Devices List -->
 					<div
-						class="rounded-xl px-3.5 py-3 border c-border flex flex-col gap-2"
+						class="rounded-xl px-4 py-3 border c-border flex flex-col gap-2"
 						style="background-color: var(--c-view-bg);">
 						<div class="flex items-center justify-between gap-2">
 							<span class="text-xs font-semibold uppercase tracking-wider c-muted">
-								Dispositivi Personali ({{ googleInfo?.personal_devices.length ?? 0 }})
+								I tuoi dispositivi ({{ googleInfo?.personal_devices.length ?? 0 }})
 							</span>
 							<button
 								type="button"
-								class="btn !h-7 !min-h-0 !px-2.5 !text-[11px]"
-								@click="copyLocalCertBundle">
-								Copia certificato PC
+								class="text-[11px] c-muted underline cursor-pointer"
+								@click="showManualCerts = !showManualCerts">
+								{{ showManualCerts ? 'Chiudi abbinamento offline' : 'Abbinamento offline' }}
 							</button>
 						</div>
 
-						<div class="flex gap-1.5">
-							<input
-								v-model="importCertBundle"
-								type="text"
-								placeholder="Incolla certificato di un altro dispositivo personale…"
-								class="flex-1 rounded-lg px-2.5 py-1.5 text-xs border c-border focus:outline-none"
-								style="background-color: var(--c-card-bg); color: var(--c-fg);">
+						<div v-if="showManualCerts" class="flex flex-col gap-2 pb-2 border-b c-border">
+							<div class="flex gap-1.5">
+								<input
+									v-model="importCertBundle"
+									type="text"
+									placeholder="Incolla certificato di un altro dispositivo personale…"
+									class="flex-1 rounded-lg px-2.5 py-1.5 text-xs border c-border focus:outline-none"
+									style="background-color: var(--c-card-bg); color: var(--c-fg);">
+								<button
+									type="button"
+									class="btn !h-8 !min-h-0 !px-2.5 !text-xs shrink-0"
+									@click="submitImportCertBundle">
+									Importa
+								</button>
+							</div>
 							<button
 								type="button"
-								class="btn !h-8 !min-h-0 !px-2.5 !text-xs shrink-0"
-								@click="submitImportCertBundle">
-								Importa
+								class="btn !h-7 !min-h-0 !px-2.5 !text-[11px] w-fit"
+								@click="copyLocalCertBundle">
+								Copia certificato di questo PC
 							</button>
 						</div>
 
 						<div
 							v-if="!googleInfo || googleInfo.personal_devices.length === 0"
 							class="text-xs c-muted text-center py-3 rounded-lg border border-dashed c-border">
-							Nessun certificato di dispositivo personale sincronizzato.
+							Nessun dispositivo personale sincronizzato.
 						</div>
 
 						<div v-else class="flex flex-col gap-1.5">

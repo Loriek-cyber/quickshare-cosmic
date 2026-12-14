@@ -1,12 +1,11 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
-use libaes::{AES_256_KEY_LEN, Cipher};
 use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use prost::Message;
@@ -27,12 +26,11 @@ use crate::location_nearby_connections::payload_transfer_frame::{
 use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::{
-    DeviceToDeviceMessage, GcmMetadata, Type, Ukey2Alert, Ukey2ClientFinished, Ukey2ClientInit,
+    DeviceToDeviceMessage, Ukey2Alert, Ukey2ClientFinished, Ukey2ClientInit,
     Ukey2HandshakeCipher, Ukey2Message, Ukey2ServerInit, ukey2_message,
 };
 use crate::securemessage::{
-    EcP256PublicKey, EncScheme, GenericPublicKey, Header, HeaderAndBody, PublicKeyType,
-    SecureMessage, SigScheme,
+    EcP256PublicKey, GenericPublicKey, HeaderAndBody, PublicKeyType, SecureMessage,
 };
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
@@ -40,8 +38,6 @@ use crate::utils::{
     hkdf_extract_expand, p256_public_key, stream_read_exact, to_four_digit_string,
 };
 use crate::{location_nearby_connections, sharing_nearby};
-
-type HmacSha256 = Hmac<Sha256>;
 
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
@@ -174,11 +170,155 @@ async fn read_frame_resumable<S: AsyncRead + Unpin>(
     crate::utils::read_frame_resumable(socket, rx_buf, SANE_FRAME_LENGTH as usize).await
 }
 
+enum DiskWriteCmd {
+    Write {
+        file: Arc<File>,
+        offset: u64,
+        buf: Vec<u8>,
+        range: std::ops::Range<usize>,
+    },
+    Barrier(tokio::sync::oneshot::Sender<Result<(), anyhow::Error>>),
+}
+
+/// Pipelined background disk writer for inbound file transfers.
+/// Keeps blocking `pwrite64` syscalls off the Tokio network/crypto worker
+/// thread and recycles `Vec<u8>` frame buffers back to the RX loop (0 allocs).
+struct AsyncDiskWriter {
+    cmd_tx: Option<tokio::sync::mpsc::Sender<DiskWriteCmd>>,
+    free_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    file_handles: std::collections::HashMap<i64, Arc<File>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for AsyncDiskWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncDiskWriter").finish_non_exhaustive()
+    }
+}
+
+impl AsyncDiskWriter {
+    const POOL_SIZE: usize = 16;
+
+    fn spawn() -> Self {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<DiskWriteCmd>(Self::POOL_SIZE);
+        let (free_tx, free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(Self::POOL_SIZE);
+        for _ in 0..Self::POOL_SIZE {
+            let _ = free_tx.try_send(Vec::with_capacity(64 * 1024 + 512));
+        }
+
+        let handle = std::thread::Builder::new()
+            .name("rqs-disk-writer".into())
+            .spawn(move || {
+                let mut sticky_err: Option<String> = None;
+                while let Some(cmd) = cmd_rx.blocking_recv() {
+                    match cmd {
+                        DiskWriteCmd::Write {
+                            file,
+                            offset,
+                            buf,
+                            range,
+                        } => {
+                            if sticky_err.is_none() {
+                                if let Err(e) = file.write_all_at(&buf[range], offset) {
+                                    sticky_err = Some(e.to_string());
+                                }
+                            }
+                            let _ = free_tx.try_send(buf);
+                        }
+                        DiskWriteCmd::Barrier(reply) => {
+                            let res = match sticky_err.take() {
+                                Some(msg) => Err(anyhow!("disk write failed: {msg}")),
+                                None => Ok(()),
+                            };
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .expect("spawn rqs-disk-writer thread");
+
+        Self {
+            cmd_tx: Some(cmd_tx),
+            free_rx,
+            file_handles: std::collections::HashMap::new(),
+            handle: Some(handle),
+        }
+    }
+
+    fn take_recycled_buf(&mut self) -> Vec<u8> {
+        match self.free_rx.try_recv() {
+            Ok(mut b) => {
+                b.clear();
+                b
+            }
+            Err(_) => Vec::with_capacity(64 * 1024 + 512),
+        }
+    }
+
+    async fn enqueue_write(
+        &mut self,
+        file: Arc<File>,
+        offset: u64,
+        buf: Vec<u8>,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), anyhow::Error> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("disk writer shut down"))?;
+        tx.send(DiskWriteCmd::Write {
+            file,
+            offset,
+            buf,
+            range,
+        })
+        .await
+        .map_err(|_| anyhow!("disk writer thread exited"))
+    }
+
+    async fn flush_barrier(&mut self) -> Result<(), anyhow::Error> {
+        let Some(tx) = self.cmd_tx.as_ref() else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(DiskWriteCmd::Barrier(reply_tx))
+            .await
+            .map_err(|_| anyhow!("disk writer thread exited"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("disk writer dropped barrier"))?
+    }
+
+    fn shutdown(&mut self) {
+        self.cmd_tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.file_handles.clear();
+    }
+}
+
+impl Drop for AsyncDiskWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[derive(Debug)]
 pub struct InboundRequest<S = TcpStream> {
     socket: S,
     /// The frame currently being read off `socket` (see `read_frame`).
     rx_buf: Vec<u8>,
+    /// High-throughput 512 KiB buffered frame reader used during steady-state
+    /// `ReceivingFiles` when no socket swap/BWU is pending.
+    rx_buffered: crate::utils::BufferedFrameReader,
+    /// Reusable frame buffer for zero-copy in-place decryption.
+    rx_frame_buf: Vec<u8>,
+    /// Reusable scratch buffers for zero-alloc encrypted control frame sends.
+    d2d_scratch: Vec<u8>,
+    tx_wire: Vec<u8>,
+    /// Pipelined background disk writer (created on demand in ReceivingFiles).
+    disk_writer: Option<AsyncDiskWriter>,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
@@ -310,6 +450,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
             },
             sender,
             rx_buf: Vec::new(),
+            rx_buffered: crate::utils::BufferedFrameReader::default(),
+            rx_frame_buf: Vec::new(),
+            d2d_scratch: Vec::new(),
+            tx_wire: Vec::new(),
+            disk_writer: None,
             receiver,
             bwu_tcp_port: None,
             bwu_pending: false,
@@ -341,6 +486,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
     /// from disk so failed, stalled, or cancelled transfers don't leave corrupted
     /// files behind.
     pub fn cleanup_partial_files(&mut self) {
+        if let Some(ref mut dw) = self.disk_writer {
+            dw.shutdown();
+        }
+        self.disk_writer = None;
         cleanup_partial_files_in_state(&mut self.state, &mut self.partial_files_guard);
     }
 
@@ -518,28 +667,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
             return Ok(OfflineFrame::decode(data)?);
         }
 
-        let smsg = SecureMessage::decode(data)?;
-        let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
-        hmac.update(&smsg.header_and_body);
-        if hmac.verify_slice(&smsg.signature).is_err() {
-            return Err(anyhow!("hmac!=signature"));
-        }
-        let header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
-        let key = self.state.decrypt_key.as_ref().unwrap();
-        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
-        cipher.set_auto_padding(true);
-        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &header_and_body.body);
-        let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
-
         let seq = self.get_client_seq_inc().await;
-        if d2d_msg.sequence_number() != seq {
-            return Err(anyhow!(
-                "seq invalid ({} vs {})",
-                d2d_msg.sequence_number(),
-                seq
-            ));
-        }
-        Ok(OfflineFrame::decode(d2d_msg.message())?)
+        let crypto = self
+            .state
+            .crypto
+            .as_ref()
+            .ok_or_else(|| anyhow!("session crypto not initialized"))?;
+        let mut buf = data.to_vec();
+        let offline_range = crypto.decrypt_secure_message_in_place(&mut buf, seq)?;
+        Ok(OfflineFrame::decode(&buf[offline_range])?)
     }
 
     /// Read one encrypted frame from the current channel and return the decrypted
@@ -595,9 +731,268 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
         Ok(())
     }
 
+    /// Fast-path zero-copy handler for a frame already stored in `self.rx_frame_buf`
+    /// during steady-state `ReceivingFiles`.
+    /// Decrypts AES-256-CBC in place (8-way AES-NI), parses `PayloadTransfer(File)`
+    /// without copying the 64 KiB body, and hands the buffer to `AsyncDiskWriter`.
+    async fn handle_receiving_frame_fast(&mut self) -> Result<(), anyhow::Error> {
+        let offline_range = if self.plaintext_channel {
+            0..self.rx_frame_buf.len()
+        } else {
+            let seq = self.get_client_seq_inc().await;
+            let crypto = self
+                .state
+                .crypto
+                .as_ref()
+                .ok_or_else(|| anyhow!("session crypto not initialized"))?;
+            crypto.decrypt_secure_message_in_place(&mut self.rx_frame_buf, seq)?
+        };
+
+        let maybe_chunk = crate::hdl::crypto::parse_file_data_chunk_ranges(
+            &self.rx_frame_buf[offline_range.clone()],
+        );
+        let Some(chunk) = maybe_chunk else {
+            // Control / KeepAlive / Bytes / Disconnection / AutoResume frame:
+            // flush any pending disk writes and delegate to the full decoder.
+            if let Some(ref mut dw) = self.disk_writer {
+                dw.flush_barrier().await?;
+            }
+            let offline = OfflineFrame::decode(&self.rx_frame_buf[offline_range])?;
+            self.rx_frame_buf.clear();
+            return self.process_offline_frame(offline).await;
+        };
+
+        let payload_id = chunk.payload_id;
+        *self
+            .state
+            .payload_chunk_counts
+            .entry(payload_id)
+            .or_insert(0) += 1;
+
+        let body_start = offline_range.start + chunk.body_range.start;
+        let body_end = offline_range.start + chunk.body_range.end;
+        let chunk_size = body_end - body_start;
+
+        let (current_offset, total_size) = {
+            let file_internal = self
+                .state
+                .transferred_files
+                .get(&payload_id)
+                .ok_or_else(|| anyhow!("File payload ID ({}) is not known", payload_id))?;
+            (file_internal.bytes_transferred, file_internal.total_size)
+        };
+
+        if chunk.offset != current_offset {
+            return Err(anyhow!(
+                "Invalid offset into file {}, expected {}",
+                chunk.offset,
+                current_offset
+            ));
+        }
+        if current_offset + chunk_size as i64 > total_size {
+            return Err(anyhow!(
+                "Transferred file size exceeds previously specified value: {} vs {}",
+                current_offset + chunk_size as i64,
+                total_size
+            ));
+        }
+
+        if chunk_size > 0 {
+            let dw = self
+                .disk_writer
+                .get_or_insert_with(AsyncDiskWriter::spawn);
+            let file_arc = if let Some(existing) = dw.file_handles.get(&payload_id) {
+                Arc::clone(existing)
+            } else {
+                let raw_file = self
+                    .state
+                    .transferred_files
+                    .get(&payload_id)
+                    .and_then(|fi| fi.file.as_ref())
+                    .ok_or_else(|| anyhow!("File handle not open for payload {payload_id}"))?;
+                let dup = Arc::new(raw_file.try_clone()?);
+                dw.file_handles.insert(payload_id, Arc::clone(&dup));
+                dup
+            };
+
+            let replacement_buf = dw.take_recycled_buf();
+            let owned_buf = std::mem::replace(&mut self.rx_frame_buf, replacement_buf);
+            dw.enqueue_write(
+                file_arc,
+                current_offset as u64,
+                owned_buf,
+                body_start..body_end,
+            )
+            .await?;
+
+            if let Some(fi) = self.state.transferred_files.get_mut(&payload_id) {
+                fi.bytes_transferred += chunk_size as i64;
+            }
+            let file_done = current_offset + chunk_size as i64 >= total_size;
+            let now = tokio::time::Instant::now();
+            let should_emit = file_done
+                || self
+                    .last_progress_emit
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
+            if should_emit {
+                self.last_progress_emit = Some(now);
+            }
+            self.update_state(
+                |e| {
+                    if let Some(tmd) = e.transfer_metadata.as_mut() {
+                        tmd.ack_bytes += chunk_size as u64;
+                    }
+                },
+                should_emit,
+            )
+            .await;
+        } else {
+            self.rx_frame_buf.clear();
+        }
+
+        if (chunk.flags & 1) == 1 {
+            // Ensure all background writes for this file have landed before
+            // closing the file handle and sending PAYLOAD_RECEIVED_ACK.
+            if let Some(ref mut dw) = self.disk_writer {
+                dw.flush_barrier().await?;
+                dw.file_handles.remove(&payload_id);
+            }
+            if let Some(fi) = self.state.transferred_files.get(&payload_id) {
+                if fi.total_size >= 0 && fi.bytes_transferred < fi.total_size {
+                    return Err(anyhow!(
+                        "File payload {} truncated ({}/{} bytes)",
+                        payload_id,
+                        fi.bytes_transferred,
+                        fi.total_size
+                    ));
+                }
+            }
+            let completed_size = self
+                .state
+                .transferred_files
+                .remove(&payload_id)
+                .map(|fi| fi.total_size);
+            self.partial_files_guard.paths.remove(&payload_id);
+
+            let ack_frame = location_nearby_connections::OfflineFrame {
+                version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                v1: Some(location_nearby_connections::V1Frame {
+                    r#type: Some(
+                        location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                    ),
+                    payload_transfer: Some(location_nearby_connections::PayloadTransferFrame {
+                        packet_type: Some(
+                            location_nearby_connections::payload_transfer_frame::PacketType::Control
+                                .into(),
+                        ),
+                        payload_header: Some(
+                            location_nearby_connections::payload_transfer_frame::PayloadHeader {
+                                id: Some(payload_id),
+                                r#type: Some(payload_header::PayloadType::File.into()),
+                                total_size: completed_size,
+                                ..Default::default()
+                            },
+                        ),
+                        control_message: Some(
+                            location_nearby_connections::payload_transfer_frame::ControlMessage {
+                                event: Some(
+                                    location_nearby_connections::payload_transfer_frame::control_message::EventType::PayloadReceivedAck
+                                        .into(),
+                                ),
+                                offset: completed_size,
+                            },
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.encrypt_and_send(&ack_frame),
+            )
+            .await;
+
+            if self.state.transferred_files.is_empty() {
+                if let Some(ref mut dw) = self.disk_writer {
+                    dw.shutdown();
+                }
+                self.disk_writer = None;
+                info!("Transfer finished");
+                self.update_state(
+                    |e| {
+                        e.state = State::Finished;
+                    },
+                    true,
+                )
+                .await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), self.disconnection()).await;
+                return Err(anyhow!(crate::errors::AppError::NotAnError));
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
         let receiving = self.state.state == State::ReceivingFiles;
+        let use_fast_rx = receiving
+            && !self.socket.is_low_bandwidth()
+            && !self.bwu_pending
+            && self.bwu_retry_at.is_none()
+            && self.rx_buf.is_empty();
         let stall_deadline = tokio::time::Instant::now() + self.receive_stall_timeout;
+
+        if use_fast_rx {
+            tokio::select! {
+                i = self.receiver.recv() => {
+                    match i {
+                        Ok(channel_msg) => {
+                            if channel_msg.id != self.state.id {
+                                return Ok(());
+                            }
+                            if channel_msg.direction == ChannelDirection::LibToFront {
+                                return Ok(());
+                            }
+                            if let Some(action) = &channel_msg.action {
+                                debug!("inbound: got: {:?}", channel_msg);
+                                self.handle_ui_action(action).await?;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            self.cleanup_partial_files();
+                            return Err(anyhow!("inbound: broadcast channel closed"));
+                        }
+                    }
+                },
+                res = self.rx_buffered.read_frame_into(&mut self.socket, &mut self.rx_frame_buf, SANE_FRAME_LENGTH as usize) => {
+                    match res {
+                        Ok(()) => {
+                            if let Err(e) = self.handle_receiving_frame_fast().await {
+                                if self.state.state != State::Finished {
+                                    self.cleanup_partial_files();
+                                }
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => {
+                            if self.state.state != State::Finished {
+                                self.cleanup_partial_files();
+                            }
+                            return Err(e);
+                        }
+                    }
+                },
+                _ = tokio::time::sleep_until(stall_deadline) => {
+                    warn!("inbound: stalled in ReceivingFiles for {:?}; aborting transfer", self.receive_stall_timeout);
+                    self.cleanup_partial_files();
+                    self.abort_transport();
+                    return Err(anyhow!("inbound transfer stalled (no data received)"));
+                }
+            }
+            return Ok(());
+        }
 
         tokio::select! {
             i = self.receiver.recv() => {
@@ -1009,10 +1404,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
 			v1: Some(location_nearby_connections::V1Frame {
 				r#type: Some(location_nearby_connections::v1_frame::FrameType::ConnectionResponse.into()),
 				connection_response: Some(location_nearby_connections::ConnectionResponseFrame {
+					status: Some(0),
 					response: Some(location_nearby_connections::connection_response_frame::ResponseStatus::Accept.into()),
 					os_info: Some(location_nearby_connections::OsInfo {
 						r#type: Some(os_type.into())
 					}),
+					nearby_connections_version: Some(1),
 					..Default::default()
 				}),
 				..Default::default()
@@ -1056,22 +1453,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
         &mut self,
         smsg: &SecureMessage,
     ) -> Result<(), anyhow::Error> {
-        let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
-        hmac.update(&smsg.header_and_body);
-        if hmac.verify_slice(&smsg.signature).is_err() {
-            return Err(anyhow!("hmac!=signature"));
-        }
+        let crypto = self
+            .state
+            .crypto
+            .as_ref()
+            .ok_or_else(|| anyhow!("session crypto not initialized"))?;
+        crypto.verify_hmac(&smsg.header_and_body, &smsg.signature)?;
 
-        let header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
+        let mut header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
+        let iv: [u8; 16] = header_and_body
+            .header
+            .iv()
+            .try_into()
+            .map_err(|_| anyhow!("invalid IV length"))?;
+        let dec_len = crypto.decrypt_cbc_pkcs7_in_place(&iv, &mut header_and_body.body)?;
 
-        let msg_data = header_and_body.body;
-        let key = self.state.decrypt_key.as_ref().unwrap();
-
-        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
-        cipher.set_auto_padding(true);
-        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &msg_data);
-
-        let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
+        let d2d_msg = DeviceToDeviceMessage::decode(&header_and_body.body[..dec_len])?;
 
         let seq = self.get_client_seq_inc().await;
         if d2d_msg.sequence_number() != seq {
@@ -1355,8 +1752,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
                                     ));
                                 }
                             }
-                            self.state.transferred_files.remove(&payload_id);
+                            let completed_size = self
+                                .state
+                                .transferred_files
+                                .remove(&payload_id)
+                                .map(|fi| fi.total_size);
                             self.partial_files_guard.paths.remove(&payload_id);
+                            // Send PAYLOAD_RECEIVED_ACK (safe-to-disconnect protocol)
+                            // so modern Android/Windows senders can confirm immediately.
+                            let ack_frame = location_nearby_connections::OfflineFrame {
+                                version: Some(
+                                    location_nearby_connections::offline_frame::Version::V1.into(),
+                                ),
+                                v1: Some(location_nearby_connections::V1Frame {
+                                    r#type: Some(
+                                        location_nearby_connections::v1_frame::FrameType::PayloadTransfer
+                                            .into(),
+                                    ),
+                                    payload_transfer: Some(
+                                        location_nearby_connections::PayloadTransferFrame {
+                                            packet_type: Some(
+                                                location_nearby_connections::payload_transfer_frame::PacketType::Control
+                                                    .into(),
+                                            ),
+                                            payload_header: Some(
+                                                location_nearby_connections::payload_transfer_frame::PayloadHeader {
+                                                    id: Some(payload_id),
+                                                    r#type: Some(
+                                                        payload_header::PayloadType::File.into(),
+                                                    ),
+                                                    total_size: completed_size,
+                                                    ..Default::default()
+                                                },
+                                            ),
+                                            control_message: Some(
+                                                location_nearby_connections::payload_transfer_frame::ControlMessage {
+                                                    event: Some(
+                                                        location_nearby_connections::payload_transfer_frame::control_message::EventType::PayloadReceivedAck
+                                                            .into(),
+                                                    ),
+                                                    offset: completed_size,
+                                                },
+                                            ),
+                                            ..Default::default()
+                                        },
+                                    ),
+                                    ..Default::default()
+                                }),
+                            };
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                self.encrypt_and_send(&ack_frame),
+                            )
+                            .await;
                             if self.state.transferred_files.is_empty() {
                                 info!("Transfer finished");
                                 self.update_state(
@@ -1854,6 +2302,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
             let mfi = self.state.transferred_files.get_mut(&id).unwrap();
 
             let file = File::create(&mfi.file_url)?;
+            #[cfg(target_os = "linux")]
+            if mfi.total_size > 0 {
+                use std::os::fd::AsRawFd;
+                // Best-effort extent preallocation to avoid per-chunk filesystem
+                // metadata allocations and fragmentation on large transfers.
+                unsafe {
+                    let _ = libc::posix_fallocate(file.as_raw_fd(), 0, mfi.total_size as libc::off_t);
+                }
+            }
             info!("Created file: {:?}", file);
             mfi.file = Some(file);
             self.partial_files_guard
@@ -1956,12 +2413,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
         let server_key = hkdf_extract_expand(&key_salt, &d2d_server, "ENC:2".as_bytes(), 32)?;
         let server_hmac_key = hkdf_extract_expand(&key_salt, &d2d_server, "SIG:1".as_bytes(), 32)?;
 
+        let session_crypto = crate::hdl::crypto::SessionCrypto::new(
+            &server_key,
+            &server_hmac_key,
+            &client_key,
+            &client_hmac_key,
+        )?;
+
         self.update_state(
             |e| {
                 e.decrypt_key = Some(client_key);
                 e.recv_hmac_key = Some(client_hmac_key);
                 e.encrypt_key = Some(server_key);
                 e.send_hmac_key = Some(server_hmac_key);
+                e.crypto = Some(session_crypto);
                 e.raw_auth_token = Some(auth_string.clone());
                 e.pin_code = Some(to_four_digit_string(&auth_string));
                 e.encryption_done = true;
@@ -2064,47 +2529,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + crate::hdl::WifiUpgradable> InboundRequ
         if self.plaintext_channel {
             return self.send_frame(frame.encode_to_vec()).await;
         }
-        let d2d_msg = DeviceToDeviceMessage {
-            sequence_number: Some(self.get_server_seq_inc().await),
-            message: Some(frame.encode_to_vec()),
-        };
-
-        let key = self.state.encrypt_key.as_ref().unwrap();
-        let msg_data = d2d_msg.encode_to_vec();
-        let iv = gen_random(16);
-
-        let mut cipher = Cipher::new_256(&key[..AES_256_KEY_LEN].try_into().unwrap());
-        cipher.set_auto_padding(true);
-        let encrypted = cipher.cbc_encrypt(&iv, &msg_data);
-
-        let hb = HeaderAndBody {
-            body: encrypted,
-            header: Header {
-                encryption_scheme: EncScheme::Aes256Cbc.into(),
-                signature_scheme: SigScheme::HmacSha256.into(),
-                iv: Some(iv),
-                public_metadata: Some(
-                    GcmMetadata {
-                        r#type: Type::DeviceToDeviceMessage.into(),
-                        version: Some(1),
-                    }
-                    .encode_to_vec(),
-                ),
-                ..Default::default()
-            },
-        };
-
-        let mut hmac = HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-        hmac.update(&hb.encode_to_vec());
-        let result = hmac.finalize();
-
-        let smsg = SecureMessage {
-            header_and_body: hb.encode_to_vec(),
-            signature: result.into_bytes().to_vec(),
-        };
-
-        self.send_frame(smsg.encode_to_vec()).await?;
-
+        let seq = self.get_server_seq_inc().await;
+        let crypto = self
+            .state
+            .crypto
+            .as_ref()
+            .ok_or_else(|| anyhow!("session crypto not initialized"))?;
+        crypto.encode_offline_frame_wire(seq, frame, &mut self.d2d_scratch, &mut self.tx_wire)?;
+        self.socket.write_all(&self.tx_wire).await?;
+        self.socket.flush().await?;
         Ok(())
     }
 
@@ -2574,14 +3007,34 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         // / WPS-PIN auth and leaves `ssid`/`password` empty, whereas
         // WIFI_HOTSPOT always spawns a 5 GHz WPA2 hotspot with explicit
         // SSID + password + gateway + port.
+        let caps = crate::hdl::wifi_capabilities();
+        let available_channels = (!caps.sta_channels.is_empty()).then(|| {
+            location_nearby_connections::AvailableChannels {
+                channels: caps.sta_channels.clone(),
+            }
+        });
+        let wifi_direct_cli_usable_channels = (!caps.sta_channels.is_empty()).then(|| {
+            location_nearby_connections::WifiDirectCliUsableChannels {
+                channels: caps.sta_channels.clone(),
+            }
+        });
+        let wifi_hotspot_sta_usable_channels = (!caps.sta_channels.is_empty()).then(|| {
+            location_nearby_connections::WifiHotspotStaUsableChannels {
+                channels: caps.sta_channels.clone(),
+            }
+        });
+
         let req_info = UpgradePathInfo {
             medium: Some(UpMedium::WifiHotspot.into()),
             upgrade_path_request: Some(UpgradePathRequest {
                 mediums: vec![UpMedium::WifiHotspot.into()],
                 medium_meta_data: Some(MediumMetadata {
-                    supports_5_ghz: Some(true),
-                    supports_6_ghz: Some(true),
+                    supports_5_ghz: Some(caps.supports_5_ghz),
+                    supports_6_ghz: Some(caps.supports_6_ghz),
                     ap_frequency: Some(-1),
+                    available_channels,
+                    wifi_direct_cli_usable_channels,
+                    wifi_hotspot_sta_usable_channels,
                     medium_role: Some(MediumRole {
                         support_wifi_direct_group_client: Some(true),
                         support_wifi_hotspot_client: Some(true),
@@ -2746,7 +3199,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
         info!(
             "BWU: phone hosts {medium:?} '{ssid}' (gateway {gateway}:{port}, freq {freq} MHz, unencrypted={offer_disables_enc}); joining"
         );
-        let guard = match crate::hdl::join_wifi(&ssid, &password).await {
+        let guard = match crate::hdl::join_wifi(&ssid, &password, freq).await {
             Ok(g) => g,
             Err(e) => {
                 warn!("BWU: couldn't join phone's '{ssid}' ({e}); falling back to local hotspot");

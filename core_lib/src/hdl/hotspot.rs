@@ -2,12 +2,109 @@
 //! Quick Share bandwidth upgrades when no shared LAN is available.
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use rand::Rng;
 use tokio::process::Command;
 
 const CON_NAME: &str = "rqs-qs-hotspot";
 pub const HOTSPOT_TCP_PORT: u16 = 61812;
+
+/// Prevents concurrent hotspot/join operations from tearing down each other's
+/// Wi-Fi state (mirrors Nearby Connections' single-active-SoftAP guard).
+static WIFI_SWITCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Hardware Wi-Fi band & usable channel capabilities probed from `iw list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiCapabilities {
+    pub supports_5_ghz: bool,
+    pub supports_6_ghz: bool,
+    /// Non-disabled channel center frequencies in MHz usable in client (STA / WFD-GC) mode.
+    pub sta_channels: Vec<i32>,
+}
+
+/// Parses `iw list` output to detect 5 GHz / 6 GHz (Wi-Fi 6E) support and
+/// usable STA/client channel frequencies (excluding `(disabled)` channels).
+pub(crate) fn parse_iw_list_capabilities(iw_out: &str) -> WifiCapabilities {
+    let mut sta_channels = Vec::new();
+    let mut supports_5_ghz = false;
+    let mut supports_6_ghz = false;
+
+    for line in iw_out.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('*') || !trimmed.contains("MHz") {
+            continue;
+        }
+        if trimmed.to_ascii_lowercase().contains("(disabled)") {
+            continue;
+        }
+        // Format: `* 5180.0 MHz [36] (22.0 dBm)` or `* 5180 MHz [36] ...`
+        let after_star = trimmed.trim_start_matches('*').trim();
+        let Some(mhz_str) = after_star.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(freq_f) = mhz_str.parse::<f32>() else {
+            continue;
+        };
+        let freq = freq_f.round() as i32;
+        if !(2400..=7200).contains(&freq) {
+            continue;
+        }
+        if (5000..5925).contains(&freq) {
+            supports_5_ghz = true;
+        } else if freq >= 5925 {
+            supports_6_ghz = true;
+        }
+        if !sta_channels.contains(&freq) {
+            sta_channels.push(freq);
+        }
+    }
+
+    WifiCapabilities {
+        supports_5_ghz,
+        supports_6_ghz,
+        sta_channels,
+    }
+}
+
+/// Cached local Wi-Fi capabilities (probed once from `iw list`).
+pub fn wifi_capabilities() -> &'static WifiCapabilities {
+    static CAPS: OnceLock<WifiCapabilities> = OnceLock::new();
+    CAPS.get_or_init(|| {
+        if let Ok(out) = std::process::Command::new("iw").arg("list").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let parsed = parse_iw_list_capabilities(&text);
+                if !parsed.sta_channels.is_empty() {
+                    info!(
+                        "Wi-Fi capabilities: 5GHz={} 6GHz(Wi-Fi 6E)={} ({} usable channels)",
+                        parsed.supports_5_ghz,
+                        parsed.supports_6_ghz,
+                        parsed.sta_channels.len()
+                    );
+                    return parsed;
+                }
+            }
+        }
+        WifiCapabilities {
+            supports_5_ghz: true,
+            supports_6_ghz: false,
+            sta_channels: Vec::new(),
+        }
+    })
+}
+
+/// Key-management preference order for joining a phone-hosted hotspot / Wi-Fi Direct group.
+/// 6 GHz (Wi-Fi 6E, >= 5925 MHz) mandates WPA3-SAE (`sae`); 2.4/5 GHz tries WPA2 (`wpa-psk`)
+/// first and falls back to WPA3-SAE (`sae`) if the peer enforces WPA3.
+pub(crate) fn join_key_mgmt_order(frequency: i32) -> [&'static str; 2] {
+    if frequency >= 5925 {
+        ["sae", "wpa-psk"]
+    } else {
+        ["wpa-psk", "sae"]
+    }
+}
 
 fn teardown_and_restore_sync(con_name: &str, ifname: &str, prior_uuid: Option<&str>) {
     let _ = std::process::Command::new("nmcli")
@@ -88,6 +185,7 @@ impl std::fmt::Debug for HotspotGuard {
 impl Drop for HotspotGuard {
     fn drop(&mut self) {
         teardown_and_restore(CON_NAME, &self.ifname, self.prior_uuid.as_deref());
+        WIFI_SWITCH_ACTIVE.store(false, Ordering::SeqCst);
         info!("Hotspot: '{}' torn down and prior Wi-Fi restored", self.ssid);
     }
 }
@@ -111,46 +209,38 @@ impl std::fmt::Debug for JoinGuard {
 impl Drop for JoinGuard {
     fn drop(&mut self) {
         teardown_and_restore(JOIN_CON_NAME, &self.ifname, self.prior_uuid.as_deref());
+        WIFI_SWITCH_ACTIVE.store(false, Ordering::SeqCst);
         info!("Join: left '{}' and prior Wi-Fi restored", self.ssid);
     }
 }
 
-pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::Error> {
-    let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
-    let ifname = devs
+pub async fn join_wifi(
+    ssid: &str,
+    password: &str,
+    frequency: i32,
+) -> Result<JoinGuard, anyhow::Error> {
+    if WIFI_SWITCH_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        anyhow::bail!("another Wi-Fi hotspot/join upgrade is already active");
+    }
+    let devs = match nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await {
+        Ok(d) => d,
+        Err(e) => {
+            WIFI_SWITCH_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    let Some(ifname) = devs
         .lines()
         .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
-        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
+    else {
+        WIFI_SWITCH_ACTIVE.store(false, Ordering::SeqCst);
+        anyhow::bail!("no Wi-Fi interface");
+    };
 
     let prior_uuid = active_wifi_uuid(&ifname).await;
-
-    let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
-
-    nmcli(&[
-        "connection",
-        "add",
-        "type",
-        "wifi",
-        "con-name",
-        JOIN_CON_NAME,
-        "ifname",
-        &ifname,
-        "ssid",
-        ssid,
-        "wifi-sec.key-mgmt",
-        "wpa-psk",
-        "wifi-sec.psk",
-        password,
-        "802-11-wireless.hidden",
-        "yes",
-        "802-11-wireless.powersave",
-        "2",
-        "connection.autoconnect",
-        "no",
-        "ipv6.method",
-        "disabled",
-    ])
-    .await?;
 
     let guard = JoinGuard {
         ssid: ssid.to_string(),
@@ -158,18 +248,56 @@ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::
         prior_uuid,
     };
 
+    let key_mgmts = join_key_mgmt_order(frequency);
     let mut last_err = None;
-    for attempt in 1..=2u8 {
-        match nmcli(&["--wait", "12", "connection", "up", JOIN_CON_NAME]).await {
-            Ok(_) => {
-                last_err = None;
-                break;
-            }
-            Err(e) => {
-                debug!("Join: attempt {attempt} to activate '{ssid}' failed: {e}");
-                last_err = Some(e);
-                if attempt < 2 {
-                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    'outer: for key_mgmt in key_mgmts {
+        let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
+        if let Err(e) = nmcli(&[
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "con-name",
+            JOIN_CON_NAME,
+            "ifname",
+            &ifname,
+            "ssid",
+            ssid,
+            "wifi-sec.key-mgmt",
+            key_mgmt,
+            "wifi-sec.psk",
+            password,
+            "802-11-wireless.hidden",
+            "yes",
+            "802-11-wireless.powersave",
+            "2",
+            "connection.autoconnect",
+            "no",
+            "ipv6.method",
+            "disabled",
+        ])
+        .await
+        {
+            debug!("Join: failed creating '{ssid}' profile with {key_mgmt}: {e}");
+            last_err = Some(e);
+            continue;
+        }
+
+        for attempt in 1..=2u8 {
+            match nmcli(&["--wait", "12", "connection", "up", JOIN_CON_NAME]).await {
+                Ok(_) => {
+                    info!("Join: activated '{ssid}' using {key_mgmt} (freq {frequency} MHz)");
+                    last_err = None;
+                    break 'outer;
+                }
+                Err(e) => {
+                    debug!(
+                        "Join: attempt {attempt} to activate '{ssid}' ({key_mgmt}) failed: {e}"
+                    );
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
                 }
             }
         }
@@ -209,11 +337,26 @@ async fn nmcli(args: &[&str]) -> Result<String, anyhow::Error> {
 }
 
 pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
-    let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
-    let ifname = devs
+    if WIFI_SWITCH_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        anyhow::bail!("another Wi-Fi hotspot/join upgrade is already active");
+    }
+    let devs = match nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await {
+        Ok(d) => d,
+        Err(e) => {
+            WIFI_SWITCH_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    let Some(ifname) = devs
         .lines()
         .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
-        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
+    else {
+        WIFI_SWITCH_ACTIVE.store(false, Ordering::SeqCst);
+        anyhow::bail!("no Wi-Fi interface");
+    };
 
     let prior_uuid = active_wifi_uuid(&ifname).await;
 
@@ -240,13 +383,28 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
         prior_uuid,
     };
 
+    // Prefer 5 GHz (`band a`) so AP traffic does not contend with 2.4 GHz BLE
+    // on combo Wi-Fi/BT cards (e.g. MediaTek MT7922); fall back to 2.4 GHz
+    // (`band bg`) if regulatory/driver limits disallow 5 GHz AP.
     let _ = nmcli(&["connection", "delete", CON_NAME]).await;
-    if let Err(e) = nmcli(&[
+    let ap_res = match nmcli(&[
         "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid", &ssid,
-        "band", "bg", "password", &password,
+        "band", "a", "password", &password,
     ])
     .await
     {
+        Ok(out) => Ok(out),
+        Err(e5) => {
+            debug!("Hotspot: 5 GHz AP failed ({e5}); falling back to 2.4 GHz (band bg)");
+            let _ = nmcli(&["connection", "delete", CON_NAME]).await;
+            nmcli(&[
+                "device", "wifi", "hotspot", "ifname", &ifname, "con-name", CON_NAME, "ssid",
+                &ssid, "band", "bg", "password", &password,
+            ])
+            .await
+        }
+    };
+    if let Err(e) = ap_res {
         drop(guard);
         return Err(e);
     }
@@ -299,7 +457,7 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_prior_wifi_uuid;
+    use super::{join_key_mgmt_order, parse_iw_list_capabilities, parse_prior_wifi_uuid};
 
     #[test]
     fn skips_stale_rqs_profiles_when_parsing_prior_wifi_uuid() {
@@ -317,5 +475,28 @@ mod tests {
             parse_prior_wifi_uuid("11111111-1111-1111-1111-111111111111:rqs-qs-hotspot:wlp4s0\n", "wlp4s0"),
             None
         );
+    }
+
+    #[test]
+    fn parses_iw_list_5ghz_and_6ghz_capabilities_and_skips_disabled() {
+        let sample = "\
+\tBand 1:
+\t\tFrequencies:
+\t\t\t* 2412.0 MHz [1] (20.0 dBm)
+\tBand 2:
+\t\tFrequencies:
+\t\t\t* 5180.0 MHz [36] (22.0 dBm)
+\t\t\t* 5720.0 MHz [144] (disabled)
+\tBand 4:
+\t\tFrequencies:
+\t\t\t* 5955.0 MHz [1] (22.0 dBm) (no IR)
+\t\t\t* 6415.0 MHz [93] (22.0 dBm) (no IR)
+";
+        let caps = parse_iw_list_capabilities(sample);
+        assert!(caps.supports_5_ghz);
+        assert!(caps.supports_6_ghz);
+        assert_eq!(caps.sta_channels, vec![2412, 5180, 5955, 6415]);
+        assert_eq!(join_key_mgmt_order(6015), ["sae", "wpa-psk"]);
+        assert_eq!(join_key_mgmt_order(5180), ["wpa-psk", "sae"]);
     }
 }

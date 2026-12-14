@@ -31,7 +31,16 @@ pub const GOOGLE_OAUTH_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2
 pub const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
 pub const NEARBY_SHARING_SCOPE: &str = "https://www.googleapis.com/auth/nearbysharing-pa";
+pub const NEARBY_SHARING_SDK_SCOPE: &str = "https://www.googleapis.com/auth/nearbysharingsdk";
 pub const PROFILE_SCOPES: &str = "openid email profile";
+
+fn scope_grants_nearby(scope: Option<&str>) -> bool {
+    let Some(s) = scope else {
+        return false;
+    };
+    s.split_whitespace()
+        .any(|tok| tok == NEARBY_SHARING_SCOPE || tok == NEARBY_SHARING_SDK_SCOPE)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -55,6 +64,7 @@ pub struct GoogleAccountInfo {
     pub name: Option<String>,
     pub avatar_url: Option<String>,
     pub registered_with_google: bool,
+    pub has_nearby_scope: bool,
     pub local_cert_count: usize,
     pub personal_devices: Vec<PersonalDeviceSummary>,
     pub last_sync_unix: Option<i64>,
@@ -88,6 +98,8 @@ struct TokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: i64,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +144,7 @@ impl NearbySharingApiClient {
             name: st.account_name,
             avatar_url: st.account_avatar_url,
             registered_with_google: st.registered_with_google,
+            has_nearby_scope: st.token_has_nearby_scope,
             local_cert_count: st.private_certs.len(),
             personal_devices: self.certs.list_personal_devices(),
             last_sync_unix: st.last_sync_unix,
@@ -232,6 +245,10 @@ impl NearbySharingApiClient {
             }
             let tok: TokenResponse = serde_json::from_str(&body)?;
             let expires_at = now_unix_secs() + tok.expires_in.max(60);
+            let has_nearby_scope = scope_grants_nearby(tok.scope.as_deref());
+            if !has_nearby_scope {
+                debug!("Google OAuth response does not contain nearbysharing-pa or nearbysharingsdk scope");
+            }
 
             let user = fetch_userinfo(&http, &tok.access_token).await.ok();
 
@@ -241,6 +258,7 @@ impl NearbySharingApiClient {
                     st.refresh_token = tok.refresh_token;
                 }
                 st.token_expires_at = expires_at;
+                st.token_has_nearby_scope = has_nearby_scope;
                 if let Some(ref u) = user {
                     st.account_email = u.email.clone();
                     st.account_name = u.name.clone();
@@ -465,6 +483,7 @@ impl NearbySharingApiClient {
         );
         self.certs.update_state(|s| {
             s.registered_with_google = true;
+            s.token_has_nearby_scope = true;
             s.last_sync_unix = Some(now_unix_secs());
             s.last_sync_note = Some(msg.clone());
             if let Some(ref pn) = person_name {
@@ -491,8 +510,29 @@ impl NearbySharingApiClient {
             st.refresh_token = None;
             st.token_expires_at = 0;
             st.registered_with_google = false;
+            st.token_has_nearby_scope = false;
             st.last_sync_note = Some("Disconnesso".to_string());
         })
+    }
+
+    /// Periodic maintenance mirroring Windows Quick Share's three certificate
+    /// schedulers (`private_certificate_expiration`,
+    /// `public_certificate_expiration`, `download_public_certificates`).
+    pub async fn run_maintenance_tick(&self) {
+        if let Err(e) = self.certs.ensure_private_certificates() {
+            warn!("Google cert scheduler: ensure_private_certificates failed: {e}");
+        }
+        match self.certs.remove_expired_public_certificates() {
+            Ok(n) if n > 0 => info!("Google cert scheduler: pruned {n} expired public certificates"),
+            Ok(_) => {}
+            Err(e) => warn!("Google cert scheduler: prune expired certs failed: {e}"),
+        }
+        let st = self.certs.snapshot();
+        if st.access_token.is_some() && (st.registered_with_google || st.token_has_nearby_scope) {
+            if let Err(e) = self.sync_personal_devices().await {
+                debug!("Google cert scheduler: periodic sync skipped/failed: {e}");
+            }
+        }
     }
 }
 
@@ -515,56 +555,119 @@ async fn wait_for_oauth_callback(
     listener: TcpListener,
     expected_state: &str,
 ) -> Result<String, anyhow::Error> {
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(180), listener.accept())
-        .await
-        .map_err(|_| anyhow!("Timeout attesa login Google nel browser"))??;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or_default();
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-    let parsed = reqwest::Url::parse(&format!("http://127.0.0.1{path}"))?;
+    loop {
+        let (mut stream, _) = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .map_err(|_| anyhow!("Timeout attesa login Google nel browser"))??;
 
-    let mut code = None;
-    let mut state = None;
-    let mut error = None;
-    for (k, v) in parsed.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "state" => state = Some(v.into_owned()),
-            "error" => error = Some(v.into_owned()),
-            _ => {}
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            continue;
         }
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req.lines().next().unwrap_or_default();
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+        let Ok(parsed) = reqwest::Url::parse(&format!("http://127.0.0.1{path}")) else {
+            continue;
+        };
+
+        // Ignore browser prefetch / favicon.ico requests (mirrors Windows OAuthHttpServer).
+        if parsed.path() != "/callback" {
+            let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(not_found.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
+
+        let mut code = None;
+        let mut state = None;
+        let mut error = None;
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                "error" => error = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+
+        let (ok, html) = if let Some(err) = error {
+            (
+                false,
+                format!("<h2>Accesso Google annullato</h2><p>{err}</p>"),
+            )
+        } else if state.as_deref() != Some(expected_state) {
+            (
+                false,
+                "<h2>Errore di sicurezza (state non valido)</h2>".to_string(),
+            )
+        } else if code.is_some() {
+            (
+                true,
+                "<h2>Accesso Google completato!</h2><p>Puoi chiudere questa scheda e tornare su RQuickShare.</p>".to_string(),
+            )
+        } else {
+            (false, "<h2>Codice OAuth mancante</h2>".to_string())
+        };
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style='font-family:sans-serif;padding:2rem;background:#111;color:#eee'>{html}</body></html>"
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+
+        if !ok {
+            return Err(anyhow!("Autenticazione Google non completata"));
+        }
+        return code.ok_or_else(|| anyhow!("Codice OAuth mancante"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_grants_nearby_recognizes_both_google_scopes() {
+        assert!(scope_grants_nearby(Some(
+            "openid email https://www.googleapis.com/auth/nearbysharing-pa"
+        )));
+        assert!(scope_grants_nearby(Some(
+            "https://www.googleapis.com/auth/nearbysharingsdk profile"
+        )));
+        assert!(!scope_grants_nearby(Some("openid email profile")));
+        assert!(!scope_grants_nearby(None));
     }
 
-    let (ok, html) = if let Some(err) = error {
-        (
-            false,
-            format!("<h2>Accesso Google annullato</h2><p>{err}</p>"),
-        )
-    } else if state.as_deref() != Some(expected_state) {
-        (
-            false,
-            "<h2>Errore di sicurezza (state non valido)</h2>".to_string(),
-        )
-    } else if code.is_some() {
-        (
-            true,
-            "<h2>Accesso Google completato!</h2><p>Puoi chiudere questa scheda e tornare su RQuickShare.</p>".to_string(),
-        )
-    } else {
-        (false, "<h2>Codice OAuth mancante</h2>".to_string())
-    };
+    #[tokio::test]
+    async fn oauth_callback_ignores_favicon_before_real_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
 
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style='font-family:sans-serif;padding:2rem;background:#111;color:#eee'>{html}</body></html>"
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+        let srv = tokio::spawn(async move { wait_for_oauth_callback(listener, "st123").await });
 
-    if !ok {
-        return Err(anyhow!("Autenticazione Google non completata"));
+        // First: browser requests /favicon.ico (must be ignored with 404, not fail OAuth).
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s1.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r1 = vec![0u8; 256];
+        let n1 = s1.read(&mut r1).await.unwrap();
+        assert!(String::from_utf8_lossy(&r1[..n1]).starts_with("HTTP/1.1 404"));
+
+        // Second: real /callback?code=abc&state=st123 arrives.
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s2.write_all(b"GET /callback?code=abc999&state=st123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r2 = vec![0u8; 512];
+        let n2 = s2.read(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2[..n2]).starts_with("HTTP/1.1 200"));
+
+        let code = srv.await.unwrap().unwrap();
+        assert_eq!(code, "abc999");
     }
-    code.ok_or_else(|| anyhow!("Codice OAuth mancante"))
 }
