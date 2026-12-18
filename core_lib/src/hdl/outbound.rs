@@ -5440,4 +5440,291 @@ mod tests {
         assert_eq!(or.state.state, State::Cancelled);
         let _ = std::fs::remove_file(&file_path);
     }
+
+    #[tokio::test]
+    async fn end_to_end_tcp_handshake_and_3stage_encrypted_pipeline_benchmark() {
+        use tokio::net::TcpListener;
+
+        // 16 MiB payload (256 x 64 KiB encrypted chunks) over real loopback TCP.
+        const PAYLOAD_SIZE: usize = 16 * 1024 * 1024;
+        let payload: Vec<u8> = (0..PAYLOAD_SIZE).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+        let file_path = make_temp_file("bench_16mb.bin", &payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let t_start = tokio::time::Instant::now();
+
+        // Peer task: full UKEY2 P-256 ECDH + HKDF-SHA256 + PairedKey + Accept + drain & decrypt.
+        let peer_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            configure_tcp_socket(&sock);
+
+            // 1. Read ConnectionRequest + Ukey2ClientInit
+            let _conn_req = read_plain_frame(&mut sock).await.unwrap();
+            let client_init_raw = read_plain_frame(&mut sock).await.unwrap();
+            let client_init_msg = Ukey2Message::decode(client_init_raw.as_slice()).unwrap();
+            let _client_init = Ukey2ClientInit::decode(client_init_msg.message_data()).unwrap();
+
+            // 2. Generate server P-256 keypair and send Ukey2ServerInit
+            let (srv_priv, srv_pub) = gen_ecdsa_keypair();
+            let pt = srv_pub.to_encoded_point(false);
+            let srv_pkey = GenericPublicKey {
+                r#type: PublicKeyType::EcP256.into(),
+                ec_p256_public_key: Some(EcP256PublicKey {
+                    x: encode_point(Bytes::from(pt.x().unwrap().to_vec())).unwrap(),
+                    y: encode_point(Bytes::from(pt.y().unwrap().to_vec())).unwrap(),
+                }),
+                ..Default::default()
+            };
+            let srv_init = Ukey2Message {
+                message_type: Some(ukey2_message::Type::ServerInit.into()),
+                message_data: Some(
+                    Ukey2ServerInit {
+                        version: Some(1),
+                        random: Some(gen_random(32)),
+                        handshake_cipher: Some(Ukey2HandshakeCipher::P256Sha512.into()),
+                        public_key: Some(srv_pkey.encode_to_vec()),
+                    }
+                    .encode_to_vec(),
+                ),
+            };
+            let srv_init_raw = srv_init.encode_to_vec();
+            send_plain_frame(&mut sock, &srv_init_raw).await.unwrap();
+
+            // 3. Read Ukey2ClientFinish + ConnectionResponse
+            let client_finish_raw = read_plain_frame(&mut sock).await.unwrap();
+            let client_finish_msg = Ukey2Message::decode(client_finish_raw.as_slice()).unwrap();
+            let client_finish =
+                Ukey2ClientFinished::decode(client_finish_msg.message_data()).unwrap();
+            let cli_pkey = GenericPublicKey::decode(client_finish.public_key()).unwrap();
+            let _conn_resp = read_plain_frame(&mut sock).await.unwrap();
+
+            // Derive UKEY2 session keys (server perspective: client/server keys swapped vs sender)
+            let ec = cli_pkey.ec_p256_public_key.as_ref().unwrap();
+            let cli_pub = p256_public_key(&ec.x, &ec.y).unwrap();
+            let shared = diffie_hellman(srv_priv.to_nonzero_scalar(), cli_pub.as_affine());
+            let derived_secret = Sha256::digest(shared.raw_secret_bytes());
+            let mut ukey_info = Vec::with_capacity(client_init_raw.len() + srv_init_raw.len());
+            ukey_info.extend_from_slice(&client_init_raw);
+            ukey_info.extend_from_slice(&srv_init_raw);
+            let next_secret = hkdf_extract_expand(b"UKEY2 v1 next", &derived_secret, &ukey_info, 32).unwrap();
+            let salt = Sha256::digest(b"D2D");
+            let d2d_client_key = hkdf_extract_expand(&salt, &next_secret, b"client", 32).unwrap();
+            let d2d_server_key = hkdf_extract_expand(&salt, &next_secret, b"server", 32).unwrap();
+            let key_salt = Sha256::digest(b"SecureMessage");
+            let cli_enc = hkdf_extract_expand(&key_salt, &d2d_client_key, b"ENC:2", 32).unwrap();
+            let cli_hmac = hkdf_extract_expand(&key_salt, &d2d_client_key, b"SIG:1", 32).unwrap();
+            let srv_enc = hkdf_extract_expand(&key_salt, &d2d_server_key, b"ENC:2", 32).unwrap();
+            let srv_hmac = hkdf_extract_expand(&key_salt, &d2d_server_key, b"SIG:1", 32).unwrap();
+            // Server encrypts with srv_* and decrypts with cli_*
+            let peer_crypto =
+                crate::hdl::crypto::SessionCrypto::new(&srv_enc, &srv_hmac, &cli_enc, &cli_hmac)
+                    .unwrap();
+
+            // Send server ConnectionResponse(Accept)
+            let accept_conn = OfflineFrame {
+                version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                v1: Some(location_nearby_connections::V1Frame {
+                    r#type: Some(
+                        location_nearby_connections::v1_frame::FrameType::ConnectionResponse.into(),
+                    ),
+                    connection_response: Some(
+                        location_nearby_connections::ConnectionResponseFrame {
+                            response: Some(ResponseStatus::Accept.into()),
+                            ..Default::default()
+                        },
+                    ),
+                    ..Default::default()
+                }),
+            };
+            send_plain_frame(&mut sock, &accept_conn.encode_to_vec())
+                .await
+                .unwrap();
+
+            let mut srv_seq = 0i32;
+            let mut cli_seq = 0i32;
+            let mut d2d_scratch = Vec::new();
+            let mut wire = Vec::new();
+
+            let encode_sharing = |srv_seq: &mut i32,
+                                  d2d_scratch: &mut Vec<u8>,
+                                  wire: &mut Vec<u8>,
+                                  inner: &sharing_nearby::Frame,
+                                  pid: i64|
+             -> Vec<u8> {
+                let body = inner.encode_to_vec();
+                let of = OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(
+                            location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                        ),
+                        payload_transfer: Some(PayloadTransferFrame {
+                            packet_type: Some(PacketType::Data.into()),
+                            payload_header: Some(PayloadHeader {
+                                id: Some(pid),
+                                r#type: Some(payload_header::PayloadType::Bytes.into()),
+                                total_size: Some(body.len() as i64),
+                                ..Default::default()
+                            }),
+                            payload_chunk: Some(PayloadChunk {
+                                offset: Some(0),
+                                flags: Some(1),
+                                body: Some(body),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                };
+                *srv_seq += 1;
+                peer_crypto
+                    .encode_offline_frame_wire(*srv_seq, &of, d2d_scratch, wire)
+                    .unwrap();
+                wire.clone()
+            };
+
+            async fn read_sharing_bytes(
+                sock: &mut TcpStream,
+                crypto: &crate::hdl::crypto::SessionCrypto,
+                cli_seq: &mut i32,
+            ) {
+                loop {
+                    let mut f = read_plain_frame(sock).await.unwrap();
+                    *cli_seq += 1;
+                    let range = crypto
+                        .decrypt_secure_message_in_place(&mut f, *cli_seq)
+                        .unwrap();
+                    let of = OfflineFrame::decode(&f[range]).unwrap();
+                    if let Some(chk) = of
+                        .v1
+                        .and_then(|v| v.payload_transfer)
+                        .and_then(|pt| pt.payload_chunk)
+                    {
+                        if (chk.flags() & 1) == 1 {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // 4. Read PairedKeyEncryption → reply PairedKeyEncryption
+            read_sharing_bytes(&mut sock, &peer_crypto, &mut cli_seq).await;
+            let pke = sharing_nearby::Frame {
+                version: Some(sharing_nearby::frame::Version::V1.into()),
+                v1: Some(sharing_nearby::V1Frame {
+                    r#type: Some(sharing_nearby::v1_frame::FrameType::PairedKeyEncryption.into()),
+                    paired_key_encryption: Some(sharing_nearby::PairedKeyEncryptionFrame {
+                        secret_id_hash: Some(gen_random(6)),
+                        signed_data: Some(gen_random(72)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            let bytes = encode_sharing(&mut srv_seq, &mut d2d_scratch, &mut wire, &pke, 1);
+            sock.write_all(&bytes).await.unwrap();
+
+            // 5. Read PairedKeyResult → reply PairedKeyResult
+            read_sharing_bytes(&mut sock, &peer_crypto, &mut cli_seq).await;
+            let pkr = sharing_nearby::Frame {
+                version: Some(sharing_nearby::frame::Version::V1.into()),
+                v1: Some(sharing_nearby::V1Frame {
+                    r#type: Some(sharing_nearby::v1_frame::FrameType::PairedKeyResult.into()),
+                    paired_key_result: Some(sharing_nearby::PairedKeyResultFrame {
+                        status: Some(paired_key_result_frame::Status::Unable.into()),
+                        os_type: Some(1),
+                    }),
+                    ..Default::default()
+                }),
+            };
+            let bytes = encode_sharing(&mut srv_seq, &mut d2d_scratch, &mut wire, &pkr, 2);
+            sock.write_all(&bytes).await.unwrap();
+
+            // 6. Read Introduction + sender Accept
+            read_sharing_bytes(&mut sock, &peer_crypto, &mut cli_seq).await;
+            read_sharing_bytes(&mut sock, &peer_crypto, &mut cli_seq).await;
+            let handshake_done = tokio::time::Instant::now();
+
+            // Send receiver Accept
+            let resp = sharing_nearby::Frame {
+                version: Some(sharing_nearby::frame::Version::V1.into()),
+                v1: Some(sharing_nearby::V1Frame {
+                    r#type: Some(sharing_nearby::v1_frame::FrameType::Response.into()),
+                    connection_response: Some(sharing_nearby::ConnectionResponseFrame {
+                        status: Some(sharing_nearby::connection_response_frame::Status::Accept.into()),
+                    }),
+                    ..Default::default()
+                }),
+            };
+            let bytes = encode_sharing(&mut srv_seq, &mut d2d_scratch, &mut wire, &resp, 3);
+            sock.write_all(&bytes).await.unwrap();
+
+            // 7. Receive, verify HMAC, decrypt in-place, and count every byte until lastChunk
+            let t_xfer = tokio::time::Instant::now();
+            let mut received_bytes = 0usize;
+            loop {
+                let mut f = read_plain_frame(&mut sock).await.unwrap();
+                cli_seq += 1;
+                let range = peer_crypto
+                    .decrypt_secure_message_in_place(&mut f, cli_seq)
+                    .unwrap();
+                let slice = crate::hdl::crypto::parse_file_data_chunk_ranges(&f[range.clone()])
+                    .expect("expected FILE data chunk");
+                received_bytes += slice.body_range.len();
+                if (slice.flags & 1) == 1 {
+                    break;
+                }
+            }
+            let xfer_dur = t_xfer.elapsed();
+            (handshake_done, received_bytes, xfer_dur)
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        configure_tcp_socket(&stream);
+        let (tx, _rx) = broadcast::channel(64);
+        let mut or = OutboundRequest::new(
+            *b"BNCH",
+            stream,
+            addr.to_string(),
+            tx,
+            OutboundPayload::Files(vec![file_path.to_string_lossy().into_owned()]),
+            RemoteDeviceInfo {
+                name: "BenchPhone".into(),
+                device_type: DeviceType::Phone,
+            },
+        );
+        or.send_connection_request().await.unwrap();
+        or.send_ukey2_client_init().await.unwrap();
+
+        loop {
+            match or.handle().await {
+                Ok(()) => {}
+                Err(e) if matches!(e.downcast_ref(), Some(crate::errors::AppError::NotAnError)) => {
+                    break;
+                }
+                Err(e) => panic!("unexpected outbound error: {e}"),
+            }
+        }
+
+        let (handshake_done, received_bytes, xfer_dur) = peer_task.await.unwrap();
+        let handshake_ms = handshake_done.duration_since(t_start).as_secs_f64() * 1000.0;
+        let mb_per_sec = (received_bytes as f64 / (1024.0 * 1024.0)) / xfer_dur.as_secs_f64();
+        eprintln!(
+            "[BENCH] Full TCP+UKEY2+Sharing handshake: {:.2} ms | 16 MiB encrypted 3-stage transfer: {:.1} MB/s ({:.2} ms)",
+            handshake_ms,
+            mb_per_sec,
+            xfer_dur.as_secs_f64() * 1000.0
+        );
+
+        assert_eq!(received_bytes, PAYLOAD_SIZE);
+        assert_eq!(or.state.state, State::Finished);
+        assert!(
+            handshake_ms < 2000.0,
+            "full handshake must be well under 2000 ms (got {handshake_ms:.2} ms)"
+        );
+        let _ = std::fs::remove_file(&file_path);
+    }
 }
