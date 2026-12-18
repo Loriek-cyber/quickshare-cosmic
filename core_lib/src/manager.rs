@@ -354,7 +354,7 @@ impl TcpServer {
     ) -> Result<(), anyhow::Error> {
         use std::time::Duration;
 
-        use crate::hdl::{dial, scan_once};
+        use crate::hdl::{cached_ble_target, dial, invalidate_cached_ble_target, scan_once};
 
         debug!("{INNER_NAME}: BLE send to {:?}", si.name);
         let session = bluer::Session::new().await?;
@@ -368,44 +368,17 @@ impl TcpServer {
         let mut connected = None;
         let mut last_err: Option<anyhow::Error> = None;
 
-        for round in 1..=3u8 {
+        // Fast path (0 ms scan): if `ble_discovery` already observed a fresh
+        // live advertisement for this peer, dial it immediately instead of
+        // paying for a redundant BLE scan before connecting.
+        if let Some(target) = cached_ble_target(&si.name) {
             if connect_ctk.is_cancelled() {
-                return Err(anyhow::anyhow!("transfer cancelled while scanning BLE"));
+                return Err(anyhow::anyhow!("transfer cancelled while dialing BLE"));
             }
-            if round > 1 {
-                tokio::select! {
-                    _ = connect_ctk.cancelled() => {
-                        return Err(anyhow::anyhow!("transfer cancelled while retrying BLE"));
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                }
-            }
-            let targets =
-                match scan_once(&adapter, Duration::from_secs(20), Some(&si.name), &connect_ctk).await
-                {
-                    Ok(t) => t,
-                    Err(e) => {
-                        warn!("{INNER_NAME}: BLE scan round {round} failed ({e}); retrying");
-                        last_err = Some(e);
-                        continue;
-                    }
-                };
-            if connect_ctk.is_cancelled() {
-                return Err(anyhow::anyhow!("transfer cancelled while scanning BLE"));
-            }
-            let (fresh, retry): (Vec<_>, Vec<_>) =
-                targets.into_iter().partition(|t| !tried.contains(&t.addr));
-            let Some(target) = fresh
-                .into_iter()
-                .next()
-                .or_else(|| retry.into_iter().next())
-            else {
-                last_err = Some(anyhow::anyhow!(
-                    "{} is no longer advertising over BLE",
-                    si.name
-                ));
-                continue;
-            };
+            info!(
+                "{INNER_NAME}: fast-dialing cached BLE target {} (psm={:?} bt_mac={:?})",
+                target.addr, target.psm, target.bt_mac
+            );
             let dial_res = tokio::select! {
                 _ = connect_ctk.cancelled() => {
                     return Err(anyhow::anyhow!("transfer cancelled while dialing BLE"));
@@ -415,15 +388,78 @@ impl TcpServer {
             match dial_res {
                 Ok(stream) => {
                     connected = Some((stream, target.rdi));
-                    break;
                 }
                 Err(e) => {
                     warn!(
-                        "{INNER_NAME}: dial {} failed on round {round} ({e}); re-scanning",
+                        "{INNER_NAME}: cached fast-dial {} failed ({e}); falling back to fresh BLE scan",
                         target.addr
                     );
+                    invalidate_cached_ble_target(&si.name);
                     tried.push(target.addr);
                     last_err = Some(e);
+                }
+            }
+        }
+
+        if connected.is_none() {
+            for round in 1..=3u8 {
+                if connect_ctk.is_cancelled() {
+                    return Err(anyhow::anyhow!("transfer cancelled while scanning BLE"));
+                }
+                if round > 1 {
+                    tokio::select! {
+                        _ = connect_ctk.cancelled() => {
+                            return Err(anyhow::anyhow!("transfer cancelled while retrying BLE"));
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+                let targets =
+                    match scan_once(&adapter, Duration::from_secs(20), Some(&si.name), &connect_ctk)
+                        .await
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            warn!("{INNER_NAME}: BLE scan round {round} failed ({e}); retrying");
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                if connect_ctk.is_cancelled() {
+                    return Err(anyhow::anyhow!("transfer cancelled while scanning BLE"));
+                }
+                let (fresh, retry): (Vec<_>, Vec<_>) =
+                    targets.into_iter().partition(|t| !tried.contains(&t.addr));
+                let Some(target) = fresh
+                    .into_iter()
+                    .next()
+                    .or_else(|| retry.into_iter().next())
+                else {
+                    last_err = Some(anyhow::anyhow!(
+                        "{} is no longer advertising over BLE",
+                        si.name
+                    ));
+                    continue;
+                };
+                let dial_res = tokio::select! {
+                    _ = connect_ctk.cancelled() => {
+                        return Err(anyhow::anyhow!("transfer cancelled while dialing BLE"));
+                    }
+                    r = dial(&adapter, &target) => r,
+                };
+                match dial_res {
+                    Ok(stream) => {
+                        connected = Some((stream, target.rdi));
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "{INNER_NAME}: dial {} failed on round {round} ({e}); re-scanning",
+                            target.addr
+                        );
+                        tried.push(target.addr);
+                        last_err = Some(e);
+                    }
                 }
             }
         }

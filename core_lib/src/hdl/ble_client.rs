@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use bluer::l2cap::{Security, SecurityLevel, Socket, SocketAddr, Stream};
@@ -34,6 +35,61 @@ const RECV_MTU: u16 = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const GHOST_WAIT: Duration = Duration::from_secs(6);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Freshness window for reusing a live `BleTarget` discovered by `ble_discovery`
+/// without triggering a redundant BLE re-scan when the user clicks Send.
+const TARGET_CACHE_TTL: Duration = Duration::from_secs(25);
+
+static TARGET_CACHE: Lazy<Mutex<HashMap<String, (BleTarget, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn cache_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+/// Store a freshly observed live `BleTarget` so `connect_ble_task` can dial it
+/// immediately (0 ms scan) before falling back to a fresh BLE scan.
+pub(crate) fn cache_ble_target(target: &BleTarget) {
+    cache_ble_target_at(target, Instant::now());
+}
+
+fn cache_ble_target_at(target: &BleTarget, now: Instant) {
+    let key = cache_key(&target.rdi.name);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = TARGET_CACHE.lock() {
+        map.insert(key, (target.clone(), now));
+    }
+}
+
+/// Look up a fresh cached `BleTarget` by device name (exact case-insensitive
+/// match first, then substring match matching `scan_once` semantics).
+pub fn cached_ble_target(name: &str) -> Option<BleTarget> {
+    cached_ble_target_at(name, Instant::now())
+}
+
+fn cached_ble_target_at(name: &str, now: Instant) -> Option<BleTarget> {
+    let needle = cache_key(name);
+    if needle.is_empty() {
+        return None;
+    }
+    let mut map = TARGET_CACHE.lock().ok()?;
+    map.retain(|_, (_, seen_at)| now.saturating_duration_since(*seen_at) <= TARGET_CACHE_TTL);
+    if let Some((target, _)) = map.get(&needle) {
+        return Some(target.clone());
+    }
+    map.iter()
+        .find(|(k, _)| k.contains(&needle))
+        .map(|(_, (t, _))| t.clone())
+}
+
+/// Remove a cached `BleTarget` (e.g. after a dial failure due to RPA rotation).
+pub fn invalidate_cached_ble_target(name: &str) {
+    let needle = cache_key(name);
+    if let Ok(mut map) = TARGET_CACHE.lock() {
+        map.remove(&needle);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BleTarget {
@@ -218,6 +274,7 @@ pub async fn scan_once(
                 ghost.get_or_insert(t);
                 continue;
             }
+            cache_ble_target(&t);
             targets.insert(addr, t);
             break;
         }
@@ -311,6 +368,7 @@ async fn scan_all(
         let Some(advert) = decode_receiver_advert(bytes) else { continue };
         let addr_type = dev.address_type().await.unwrap_or(AddressType::LeRandom);
         if let Some(t) = advert.into_target(addr, addr_type) {
+            cache_ble_target(&t);
             targets.insert(t.rdi.name.clone(), t);
         }
     }
@@ -395,10 +453,15 @@ pub async fn dial(
     };
 
     let local = adapter.address().await?;
+    // Only disconnect and settle if BlueZ actually holds an existing ACL link
+    // to this peer; avoiding an unconditional 500 ms sleep cuts cold connect
+    // latency by half a second.
     if let Ok(dev) = adapter.device(target.addr) {
-        let _ = dev.disconnect().await;
+        if dev.is_connected().await.unwrap_or(false) {
+            let _ = dev.disconnect().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
     let mut stream = None;
     for attempt in 1..=5 {
@@ -420,7 +483,7 @@ pub async fn dial(
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 debug!("{INNER_NAME}: connect attempt {attempt} failed: {e}");
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
             }
             Err(_) => {
@@ -430,7 +493,7 @@ pub async fn dial(
         };
 
         let mut sent = false;
-        for _ in 1..=12 {
+        for _ in 1..=30 {
             match send_frame(&mut s, &[CMD_REQUEST_DATA_CONNECTION]).await {
                 Ok(()) => {
                     sent = true;
@@ -444,7 +507,7 @@ pub async fn dial(
                     if !enotconn {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
         }
@@ -458,7 +521,7 @@ pub async fn dial(
             break;
         }
         drop(s);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     let mut stream = match stream {
@@ -556,8 +619,6 @@ async fn sdp_lookup_rfcomm_channel(bt_mac: Address) -> Result<u8, anyhow::Error>
     pdu.extend_from_slice(&NEARBY_SHARING_RFCOMM_UUID);
     pdu.extend_from_slice(&[0x02, 0x00, 0x35, 0x03, 0x09, 0x00, 0x04, 0x00]);
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
-
     let mut last_err = None;
     for attempt in 1..=3u8 {
         let sock = Socket::<bluer::l2cap::SeqPacket>::new_seq_packet()?;
@@ -571,19 +632,19 @@ async fn sdp_lookup_rfcomm_channel(bt_mac: Address) -> Result<u8, anyhow::Error>
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 last_err = Some(anyhow::Error::from(e));
-                if attempt < 3 { tokio::time::sleep(Duration::from_millis(500)).await; }
+                if attempt < 3 { tokio::time::sleep(Duration::from_millis(200)).await; }
                 continue;
             }
             Err(_) => {
                 last_err = Some(anyhow::anyhow!("SDP connect to {bt_mac} timed out"));
-                if attempt < 3 { tokio::time::sleep(Duration::from_millis(500)).await; }
+                if attempt < 3 { tokio::time::sleep(Duration::from_millis(200)).await; }
                 continue;
             }
         };
 
         if let Err(e) = sdp.send(&pdu).await {
             last_err = Some(anyhow::Error::from(e));
-            if attempt < 3 { tokio::time::sleep(Duration::from_millis(500)).await; }
+            if attempt < 3 { tokio::time::sleep(Duration::from_millis(200)).await; }
             continue;
         }
         let mut resp = [0u8; 1024];
@@ -591,7 +652,7 @@ async fn sdp_lookup_rfcomm_channel(bt_mac: Address) -> Result<u8, anyhow::Error>
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 last_err = Some(anyhow::Error::from(e));
-                if attempt < 3 { tokio::time::sleep(Duration::from_millis(500)).await; }
+                if attempt < 3 { tokio::time::sleep(Duration::from_millis(200)).await; }
                 continue;
             }
             Err(_) => {
@@ -616,27 +677,43 @@ fn parse_sdp_rfcomm_channel(resp: &[u8]) -> Option<u8> {
 
 async fn dial_rfcomm(bt_mac: Address) -> Result<MigratableStream, anyhow::Error> {
     let channel = sdp_lookup_rfcomm_channel(bt_mac).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let t0 = Instant::now();
-    let sock = bluer::rfcomm::Socket::new()?;
-    sock.set_security(bluer::rfcomm::Security {
-        level: bluer::rfcomm::SecurityLevel::Low,
-        key_size: 0,
-    })?;
-    sock.bind(bluer::rfcomm::SocketAddr::new(Address::any(), 0))?;
-    let stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        sock.connect(bluer::rfcomm::SocketAddr::new(bt_mac, channel)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("RFCOMM connect to {bt_mac} ch {channel} timed out"))??;
-
-    info!(
-        "{INNER_NAME}: connected RFCOMM to {bt_mac} (ch {channel}) in {:?}",
-        t0.elapsed()
-    );
-    Ok(MigratableStream::Rfcomm(stream))
+    let mut last_err = None;
+    for attempt in 1..=2u8 {
+        let sock = bluer::rfcomm::Socket::new()?;
+        sock.set_security(bluer::rfcomm::Security {
+            level: bluer::rfcomm::SecurityLevel::Low,
+            key_size: 0,
+        })?;
+        sock.bind(bluer::rfcomm::SocketAddr::new(Address::any(), 0))?;
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            sock.connect(bluer::rfcomm::SocketAddr::new(bt_mac, channel)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => {
+                info!(
+                    "{INNER_NAME}: connected RFCOMM to {bt_mac} (ch {channel}) in {:?} (attempt {attempt})",
+                    t0.elapsed()
+                );
+                return Ok(MigratableStream::Rfcomm(stream));
+            }
+            Ok(Err(e)) => {
+                last_err = Some(anyhow::Error::from(e));
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+            Err(_) => {
+                last_err = Some(anyhow::anyhow!(
+                    "RFCOMM connect to {bt_mac} ch {channel} timed out"
+                ));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("RFCOMM connect to {bt_mac} failed")))
 }
 
 #[cfg(test)]
@@ -668,5 +745,39 @@ mod tests {
         let resp =
             hex::decode("070001001900163514360011090004350c35031901003505190003080900").unwrap();
         assert_eq!(parse_sdp_rfcomm_channel(&resp), Some(9));
+    }
+
+    #[test]
+    fn target_cache_hits_expires_and_invalidates() {
+        let target = BleTarget {
+            addr: Address::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+            addr_type: AddressType::LeRandom,
+            psm: Some(128),
+            bt_mac: None,
+            endpoint_id: *b"FAST",
+            rdi: RemoteDeviceInfo {
+                name: "Pixel 9 Pro".into(),
+                device_type: DeviceType::Phone,
+            },
+        };
+        let t0 = Instant::now();
+        cache_ble_target_at(&target, t0);
+
+        // Exact case-insensitive hit
+        let hit = cached_ble_target_at("pixel 9 pro", t0 + Duration::from_secs(5))
+            .expect("should hit fresh cache");
+        assert_eq!(hit.psm, Some(128));
+        assert_eq!(hit.addr, target.addr);
+
+        // Invalidating removes entry
+        invalidate_cached_ble_target("Pixel 9 Pro");
+        assert!(cached_ble_target_at("Pixel 9 Pro", t0 + Duration::from_secs(5)).is_none());
+
+        // TTL expiry evicts stale entries
+        cache_ble_target_at(&target, t0);
+        assert!(
+            cached_ble_target_at("Pixel 9 Pro", t0 + TARGET_CACHE_TTL + Duration::from_secs(1))
+                .is_none()
+        );
     }
 }
