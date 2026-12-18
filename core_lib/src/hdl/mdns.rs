@@ -42,6 +42,7 @@ pub struct MDnsServer {
     ble_receiver: Receiver<()>,
     visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
     visibility_receiver: watch::Receiver<Visibility>,
+    device_name_receiver: watch::Receiver<String>,
 }
 
 impl MDnsServer {
@@ -51,6 +52,7 @@ impl MDnsServer {
         ble_receiver: Receiver<()>,
         visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
         visibility_receiver: watch::Receiver<Visibility>,
+        device_name_receiver: watch::Receiver<String>,
     ) -> Result<Self, anyhow::Error> {
         let initial_vis = *visibility_receiver.borrow();
         let service_info =
@@ -64,6 +66,7 @@ impl MDnsServer {
             ble_receiver,
             visibility_sender,
             visibility_receiver,
+            device_name_receiver,
         })
     }
 
@@ -127,6 +130,28 @@ impl MDnsServer {
                         if visibility == Visibility::Temporarily {
                             interval.reset();
                         }
+                    }
+                }
+                res = self.device_name_receiver.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let new_name = self.device_name_receiver.borrow_and_update().clone();
+                    info!("{INNER_NAME}: device name changed to '{new_name}'");
+                    if visibility != Visibility::Invisible {
+                        if let Ok(receiver) = self.daemon.unregister(self.service_info.get_fullname()) {
+                            let _ = receiver.recv_timeout(Duration::from_millis(500));
+                        }
+                        if let Ok(new_si) = Self::build_service(
+                            self.endpoint_id,
+                            self.service_port,
+                            DeviceType::Laptop,
+                            visibility,
+                        ) {
+                            self.service_info = new_si;
+                        }
+                        self.daemon.register(self.service_info.clone())?;
+                        let _ = self.daemon.register_resend(self.service_info.get_fullname());
                     }
                 }
                 res = ble_receiver.recv(), if !ble_closed => {

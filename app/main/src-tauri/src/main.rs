@@ -24,7 +24,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::logger::set_up_logging;
 use crate::notification::{send_request_notification, send_temporarily_notification};
 use crate::store::{
-    get_download_path, get_port, get_realclose, get_visibility, init_default, set_visibility,
+    get_device_display_name, get_download_path, get_port, get_realclose, get_visibility,
+    init_default, set_visibility,
 };
 
 mod cmds;
@@ -63,6 +64,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
+            cmds::change_device_name,
             cmds::change_download_path,
             cmds::change_visibility,
             cmds::start_discovery,
@@ -72,6 +74,8 @@ async fn main() -> Result<(), anyhow::Error> {
             cmds::send_to_rs,
             cmds::list_themes,
             cmds::get_themes_dir,
+            cmds::list_languages,
+            cmds::get_languages_dir,
             cmds::copy_received_files,
             cmds::read_clipboard_for_send,
             cmds::bluetooth_status,
@@ -136,6 +140,7 @@ async fn main() -> Result<(), anyhow::Error> {
             let visibility = get_visibility(app.app_handle());
             let port_number = get_port(app.app_handle());
             let download_path = get_download_path(app.app_handle());
+            let device_display_name = get_device_display_name(app.app_handle());
 
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log
@@ -146,6 +151,9 @@ async fn main() -> Result<(), anyhow::Error> {
                     trace!("Beginning of RQS start");
                     // Start the RQuickShare service
                     let mut rqs = RQS::new(visibility, port_number, download_path);
+                    if let Some(name) = device_display_name {
+                        rqs.set_device_name(name);
+                    }
                     let (sender_file, ble_receiver) = rqs.run().await.unwrap();
 
                     // Define state for tauri app

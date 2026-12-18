@@ -67,6 +67,8 @@ pub struct RQS {
 
     pub visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
     visibility_receiver: watch::Receiver<Visibility>,
+    device_name_sender: Arc<Mutex<watch::Sender<String>>>,
+    device_name_receiver: watch::Receiver<String>,
 
     ble_sender: broadcast::Sender<()>,
     port_number: Option<u32>,
@@ -95,6 +97,7 @@ impl RQS {
 
         let (visibility_sender, visibility_receiver) = watch::channel(Visibility::Invisible);
         let _ = visibility_sender.send(visibility);
+        let (device_name_sender, device_name_receiver) = watch::channel(get_device_name());
 
         Self {
             tracker: None,
@@ -102,6 +105,8 @@ impl RQS {
             discovery_ctk: None,
             visibility_sender: Arc::new(Mutex::new(visibility_sender)),
             visibility_receiver,
+            device_name_sender: Arc::new(Mutex::new(device_name_sender)),
+            device_name_receiver,
             ble_sender,
             port_number,
             message_sender,
@@ -152,6 +157,7 @@ impl RQS {
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
             self.visibility_receiver.clone(),
+            self.device_name_receiver.clone(),
         )?;
         let ctk = ctoken.clone();
         tracker.spawn(async move { mdns.run(ctk).await });
@@ -222,19 +228,19 @@ impl RQS {
             {
                 let adv_slot0 = slot0_advert.clone();
                 let adv_vis = self.visibility_receiver.clone();
+                let adv_name = self.device_name_receiver.clone();
                 let actk = ctoken.clone();
                 tracker.spawn(async move {
                     match crate::hdl::ReceiverAdvertiser::new(
                         endpoint_id_arr,
                         DeviceType::Laptop as u8,
-                        &rx_device_name,
                         l2cap_psm,
                         adv_slot0,
                     )
                     .await
                     {
                         Ok(adv) => {
-                            if let Err(e) = adv.run(adv_vis, actk).await {
+                            if let Err(e) = adv.run(adv_vis, adv_name, actk).await {
                                 error!("ReceiverAdvertiser: {e}");
                             }
                         }
@@ -340,7 +346,17 @@ impl RQS {
     }
 
     pub fn set_device_name(&self, name: String) {
-        let mut guard = DEVICE_NAME.write().unwrap();
-        *guard = name;
+        let trimmed = name.trim();
+        let resolved = if trimmed.is_empty() {
+            sys_metrics::host::get_hostname().unwrap_or_else(|_| "RQuickShare".to_string())
+        } else {
+            trimmed.to_string()
+        };
+        info!("Setting device name to '{resolved}'");
+        {
+            let mut guard = DEVICE_NAME.write().unwrap();
+            *guard = resolved.clone();
+        }
+        let _ = self.device_name_sender.lock().unwrap().send(resolved);
     }
 }

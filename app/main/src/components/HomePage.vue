@@ -1,5 +1,5 @@
 <template>
-	<div class="qs-app-shell" :data-theme="resolvedTheme">
+	<div class="qs-app-shell" :data-theme="resolvedTheme" :style="themeCssVars">
 		<ToastNotification />
 
 		<SettingsModal
@@ -16,6 +16,8 @@
 			@close="settingsOpen = false"
 			@open-rename="renameModalOpen = true"
 			@set-theme-preference="setThemePreference"
+			@set-xml-theme="setXmlTheme"
+			@set-language="setLanguage"
 			@add-trusted-device="addTrustedDevice"
 			@remove-trusted-device="removeTrustedDevice"
 			@set-uri-behavior="setUriBehavior"
@@ -43,78 +45,17 @@
 		<div class="qs-home-body">
 			<ReceivedFilesSidebar
 				:files="receivedSidebarFiles"
+				:incoming="incomingSidebarTransfers"
 				:theme="resolvedTheme"
-				@select-file="onSelectReceivedFile" />
+				@select-file="onSelectReceivedFile"
+				@clear-files="clearReceivedHistory"
+				@accept-transfer="sendCmd(vm, $event, 'AcceptTransfer')"
+				@trust-and-accept="trustAndAccept($event.id, $event.sender)"
+				@reject-transfer="sendCmd(vm, $event, 'RejectTransfer')"
+				@cancel-transfer="sendCmd(vm, $event, 'CancelTransfer')"
+				@dismiss-transfer="removeRequest(vm, $event)" />
 
-			<main class="qs-home-main" :class="{ 'is-idle': homeStage === 'idle' && inboundActiveRequests.length === 0 }">
-				<!-- Incoming / Active Inbound Requests (consent, receiving, errors) -->
-				<div v-if="inboundActiveRequests.length > 0" class="qs-inbound-stack">
-					<div
-						v-for="item in inboundActiveRequests"
-						:key="item.id"
-						class="qs-inbound-card">
-						<div class="qs-inbound-card__top">
-							<div class="qs-inbound-card__copy">
-								<span class="qs-inbound-card__title">{{ item.name }}</span>
-								<span v-if="item.state === 'WaitingForUserConsent'" class="qs-inbound-card__sub">
-									Vuole condividere {{ item.files?.join(', ') ?? item.text_description ?? 'alcuni file' }}
-								</span>
-								<span v-else-if="item.state === 'ReceivingFiles'" class="qs-inbound-card__sub">
-									Ricezione in corso… {{ item.files?.join(', ') ?? '' }}
-								</span>
-								<span v-else-if="item.state === 'Cancelled'" class="qs-inbound-card__sub">
-									Trasferimento annullato
-								</span>
-								<span v-else-if="item.state === 'Rejected'" class="qs-inbound-card__sub">
-									Trasferimento rifiutato
-								</span>
-								<span v-else-if="item.state === 'Disconnected'" class="qs-inbound-card__sub">
-									Disconnessione imprevista
-								</span>
-							</div>
-
-							<div v-if="item.state === 'WaitingForUserConsent'" class="qs-inbound-actions">
-								<button
-									v-if="!isTrusted(item.name)"
-									type="button"
-									class="qs-action-btn"
-									@click="trustAndAccept(item.id, item.name)">
-									Fidati sempre
-								</button>
-								<button
-									type="button"
-									class="qs-action-btn"
-									@click="sendCmd(vm, item.id, 'RejectTransfer')">
-									Rifiuta
-								</button>
-								<button
-									type="button"
-									class="qs-action-btn qs-action-btn--primary"
-									@click="sendCmd(vm, item.id, 'AcceptTransfer')">
-									Accetta
-								</button>
-							</div>
-
-							<div v-else-if="item.state === 'ReceivingFiles'" class="qs-inbound-actions">
-								<button
-									type="button"
-									class="qs-action-btn"
-									@click="sendCmd(vm, item.id, 'CancelTransfer')">
-									Annulla
-								</button>
-							</div>
-
-							<div v-else class="qs-inbound-actions">
-								<button
-									type="button"
-									class="qs-action-btn"
-									@click="removeRequest(vm, item.id)">
-									Pulisci
-								</button>
-							</div>
-						</div>
-					</div>
-				</div>
+			<main class="qs-home-main" :class="{ 'is-idle': homeStage === 'idle' }">
 
 				<header v-if="headerCopy" class="qs-home-header">
 					<h1 class="qs-home-header__title">{{ headerCopy.title }}</h1>
@@ -142,7 +83,7 @@
 					:files="queuedFileModels"
 					:theme="resolvedTheme"
 					:is-demo-queue-full="false"
-					clear-label="Svuota coda"
+					:clear-label="i18n.t('queue.clear')"
 					@keep-only-first="clearSending(vm)"
 					@add-more="openFilePicker(true)" />
 
@@ -159,7 +100,7 @@
 							type="button"
 							class="qs-action-btn"
 							@click="sendCmd(vm, activeOutboundRequest.id, 'CancelTransfer')">
-							Annulla trasferimento
+							{{ i18n.t('home.cancel_transfer') }}
 						</button>
 					</template>
 				</TransferProgressCard>
@@ -178,6 +119,7 @@
 					v-if="showDeviceSection && discoveredDeviceModels.length > 0"
 					:devices="discoveredDeviceModels"
 					:theme="resolvedTheme"
+					:heading="i18n.t('home.devices_heading')"
 					class="qs-home-devices"
 					:class="{ 'qs-home-devices--idle': homeStage === 'idle' }"
 					@select-device="onSelectDevice" />
@@ -186,9 +128,9 @@
 					v-else-if="showDeviceSection && discoveryRunning"
 					class="qs-discovery-hint"
 					:class="{ 'qs-home-devices--idle': homeStage === 'idle' }">
-					<span class="qs-discovery-hint__label">DISPOSITIVI TROVATI</span>
+					<span class="qs-discovery-hint__label">{{ i18n.t('home.devices_heading') }}</span>
 					<div class="qs-discovery-hint__card">
-						Ricerca dispositivi vicini su Wi-Fi e Bluetooth…
+						{{ i18n.t('home.searching_devices') }}
 					</div>
 				</div>
 			</main>
@@ -234,6 +176,7 @@ import type {
 	DiscoveredDevice,
 	FileCategory,
 	HomeStage,
+	IncomingTransfer,
 	QueuedFile,
 	ReceivedFile,
 	ReceiveNotification,
@@ -242,10 +185,24 @@ import type {
 	VisibilityMode,
 } from '@design/types/design';
 
-import { ToastNotification, ToDelete, stateToDisplay, autostartKey, DisplayedItem, useToastStore, opt, ToastType, utils } from '../vue_lib';
+import {
+	ToastNotification,
+	ToDelete,
+	stateToDisplay,
+	autostartKey,
+	DisplayedItem,
+	useToastStore,
+	useI18nStore,
+	useThemeStore,
+	opt,
+	ToastType,
+	utils,
+} from '../vue_lib';
 import SettingsModal from '../composables/SettingsModal.vue';
 
 const THEME_PREF_KEY = 'ui_theme_preference';
+const XML_THEME_KEY = 'ui_xml_theme';
+const LANGUAGE_KEY = 'ui_language';
 const DEVICE_DISPLAY_NAME_KEY = 'device_display_name';
 const TRUSTED_KEY = 'trusted_devices';
 const URI_BEHAVIOR_KEY = 'uri_behavior';
@@ -263,32 +220,48 @@ interface ReceivedHistoryEntry extends ReceivedFile {
 
 function classifyFile(fileName: string): FileCategory {
 	const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
-	if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'svg', 'bmp'].includes(ext)) return 'image';
+	if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'svg', 'bmp', 'avif'].includes(ext)) return 'image';
 	if (ext === 'pdf') return 'pdf';
-	if (['zip', 'tar', 'gz', '7z', 'rar', 'xz'].includes(ext)) return 'archive';
-	if (['mov', 'mp4', 'mkv', 'webm', 'avi'].includes(ext)) return 'video';
+	if (['zip', 'tar', 'gz', '7z', 'rar', 'xz', 'zst'].includes(ext)) return 'archive';
+	if (['mov', 'mp4', 'mkv', 'webm', 'avi', 'm4v'].includes(ext)) return 'video';
+	if (['mp3', 'wav', 'flac', 'ogg', 'aac', 'm4a', 'opus'].includes(ext)) return 'audio';
+	if (['doc', 'docx', 'txt', 'md', 'rtf', 'odt', 'csv', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext)) return 'document';
+	if (['js', 'ts', 'py', 'rs', 'vue', 'html', 'css', 'json', 'sh', 'c', 'cpp', 'go', 'java'].includes(ext)) return 'code';
 	return 'other';
 }
 
-function describeExtension(ext: string): string {
+function describeExtension(ext: string, t: (k: string, p?: Record<string, string | number>) => string): string {
 	switch (ext) {
 		case 'PDF':
-			return 'Documento PDF';
+			return t('file.pdf');
 		case 'JPG':
 		case 'JPEG':
 		case 'PNG':
 		case 'WEBP':
-			return 'Immagine';
+		case 'GIF':
+		case 'HEIC':
+			return t('file.image');
 		case 'MOV':
 		case 'MP4':
 		case 'MKV':
-			return 'Video';
+		case 'WEBM':
+		case 'AVI':
+			return t('file.video');
+		case 'MP3':
+		case 'WAV':
+		case 'FLAC':
+		case 'OGG':
+		case 'AAC':
+		case 'M4A':
+			return t('file.audio');
 		case 'ZIP':
 		case 'TAR':
 		case '7Z':
-			return 'Archivio';
+		case 'RAR':
+		case 'GZ':
+			return t('file.archive');
 		default:
-			return ext ? `File ${ext}` : 'File';
+			return ext ? t('file.generic_ext', { ext }) : t('file.generic');
 	}
 }
 
@@ -319,12 +292,16 @@ export default {
 	async setup() {
 		const store = (await getStore('.settings.json'))!;
 		const toastStore = useToastStore();
+		const i18n = useI18nStore();
+		const themeStore = useThemeStore();
 		const dialogOpen = tauriDialog;
 
 		return {
 			stateToDisplay,
 			store,
 			toastStore,
+			i18n,
+			themeStore,
 			invoke,
 			getVersion,
 			enable,
@@ -349,6 +326,8 @@ export default {
 			cleanupInterval: opt<NodeJS.Timeout>(),
 			// eslint-disable-next-line no-undef
 			receiveToastTimer: opt<NodeJS.Timeout>(),
+			// eslint-disable-next-line no-undef
+			outboundSuccessTimer: opt<NodeJS.Timeout>(),
 			unlisten: Array<UnlistenFn>(),
 			handledFinished: new Set<string>(),
 			autoAcceptedIds: new Set<string>(),
@@ -398,6 +377,7 @@ export default {
 			this.hostname = await invoke('get_hostname');
 			this.version = await getVersion();
 
+			await Promise.all([this.i18n.loadLanguages(), this.themeStore.loadThemes()]);
 			await this.loadUserPreferences();
 			await this.getVisibility(this);
 
@@ -463,7 +443,7 @@ export default {
 						if (senderName && this.isTrusted(senderName)) {
 							this.autoAcceptedIds.add(merged.id);
 							await this.sendCmd(this, merged.id, 'AcceptTransfer');
-							this.toastStore.addToast(`Accettato automaticamente da ${senderName}`, ToastType.Success);
+							this.toastStore.addToast(this.i18n.t('toast.auto_accepted', { sender: senderName }), ToastType.Success);
 						}
 					}
 
@@ -490,10 +470,22 @@ export default {
 						}
 					}
 
+					// Auto-return to home briefly after outbound transfer finishes
+					if (merged.state === 'Finished' && merged.rtype === 'Outbound') {
+						if (this.outboundSuccessTimer) clearTimeout(this.outboundSuccessTimer);
+						const finishedId = merged.id;
+						this.outboundSuccessTimer = setTimeout(() => {
+							this.outboundSuccessTimer = null;
+							if (this.completedOutboundRequest?.id === finishedId) {
+								this.finishOutboundSuccess();
+							}
+						}, 800);
+					}
+
 					// Automatic URI / text / file clipboard handling & sidebar history on inbound Finished
 					if (merged.state === 'Finished' && merged.rtype !== 'Outbound' && !this.handledFinished.has(merged.id)) {
 						this.handledFinished.add(merged.id);
-						const sender = merged.meta?.source?.name ?? 'Dispositivo vicino';
+						const sender = merged.meta?.source?.name ?? this.i18n.t('home.nearby_device');
 						const textType = merged.meta?.text_type ?? undefined;
 						const textPayload = merged.meta?.text_payload ?? undefined;
 						const files = merged.meta?.files ?? undefined;
@@ -505,7 +497,7 @@ export default {
 								? files[0].split('/').pop() ?? files[0]
 								: textPayload
 									? textPayload.slice(0, 36)
-									: 'File ricevuto';
+									: this.i18n.t('home.received_file_fallback');
 
 						const category: FileCategory =
 							files && files.length > 0 ? classifyFile(primaryName) : 'other';
@@ -522,9 +514,10 @@ export default {
 							}
 						}
 
+						const entryId = `${merged.id}-${Date.now()}`;
 						this.receivedHistory = [
 							{
-								id: `${merged.id}-${Date.now()}`,
+								id: entryId,
 								name: primaryName,
 								sender,
 								size: formatBytes(totalBytes),
@@ -533,16 +526,24 @@ export default {
 								filePath: resolvedFilePath,
 								textPayload,
 								textType,
+								justFinished: true,
 							},
 							...this.receivedHistory,
 						].slice(0, 12);
+
+						setTimeout(() => {
+							const target = this.receivedHistory.find((entry) => entry.id === entryId);
+							if (target) {
+								target.justFinished = false;
+							}
+						}, 1800);
 
 						if (resolvedFilePath) {
 							void this.loadFilePreview(resolvedFilePath);
 						}
 
 						this.showReceiveToast({
-							title: textType ? 'Testo ricevuto' : 'File ricevuto',
+							title: textType ? this.i18n.t('toast.text_received') : this.i18n.t('toast.file_received'),
 							fileName: primaryName,
 							sender,
 							category,
@@ -552,7 +553,7 @@ export default {
 							if (textType === 'Url') {
 								if (this.uriBehavior === 'open') {
 									await this.openUrl(textPayload);
-									this.toastStore.addToast('Link aperto automaticamente', ToastType.Success);
+									this.toastStore.addToast(this.i18n.t('toast.link_opened'), ToastType.Success);
 								} else if (this.uriBehavior === 'copy') {
 									await this.writeToClipboard(textPayload);
 								}
@@ -567,7 +568,10 @@ export default {
 									maxMb: this.autoCopyMaxMb,
 								});
 								if (copied) {
-									this.toastStore.addToast(`File copiato negli appunti (< ${this.autoCopyMaxMb} MB)`, ToastType.Success);
+									this.toastStore.addToast(
+										this.i18n.t('toast.file_copied', { maxMb: this.autoCopyMaxMb }),
+										ToastType.Success
+									);
 								}
 							} catch (e) {
 								console.error('Error auto-copying file', e);
@@ -663,6 +667,7 @@ export default {
 		this.unlisten.forEach((el) => el());
 		if (this.cleanupInterval) clearInterval(this.cleanupInterval);
 		if (this.receiveToastTimer) clearTimeout(this.receiveToastTimer);
+		if (this.outboundSuccessTimer) clearTimeout(this.outboundSuccessTimer);
 	},
 
 	computed: {
@@ -675,6 +680,10 @@ export default {
 				return this.systemPrefersDark ? 'dark' : 'light';
 			}
 			return this.themePreference;
+		},
+
+		themeCssVars(): Record<string, string> {
+			return this.themeStore.getCssVars(this.resolvedTheme);
 		},
 
 		displayDeviceName(): string {
@@ -731,23 +740,23 @@ export default {
 			switch (this.homeStage) {
 				case 'single-file':
 					return {
-						title: 'Invia file',
-						subtitle: 'Seleziona un dispositivo per inviare il file.',
+						title: this.i18n.t('home.send_title'),
+						subtitle: this.i18n.t('home.send_single_sub'),
 					};
 				case 'queue':
 					return {
-						title: 'Invia file',
-						subtitle: 'Seleziona un dispositivo per inviare i file in coda.',
+						title: this.i18n.t('home.send_title'),
+						subtitle: this.i18n.t('home.send_queue_sub'),
 					};
 				case 'sending':
 					return {
-						title: 'Trasferimento file',
-						subtitle: 'Mantieni vicini i dispositivi fino al termine.',
+						title: this.i18n.t('home.sending_title'),
+						subtitle: this.i18n.t('home.sending_sub'),
 					};
 				case 'success':
 					return {
-						title: 'Invio completato',
-						subtitle: 'Il trasferimento si è concluso senza errori.',
+						title: this.i18n.t('home.success_title'),
+						subtitle: this.i18n.t('home.success_sub'),
 					};
 				default:
 					return null;
@@ -768,7 +777,7 @@ export default {
 					id: `${idx}-${fullPath}`,
 					name,
 					extension,
-					description: describeExtension(rawExt),
+					description: describeExtension(rawExt, this.i18n.t),
 					size: '',
 					sizeMb: 0,
 					previewUrl: this.filePreviews[fullPath],
@@ -782,7 +791,9 @@ export default {
 				.map((item) => ({
 					id: item.id,
 					name: item.name,
-					subtitle: item.isBle ? 'Bluetooth · disponibile' : 'Wi-Fi · disponibile',
+					subtitle: item.isBle
+						? this.i18n.t('home.device_ble_available')
+						: this.i18n.t('home.device_wifi_available'),
 					type: item.deviceType === 'Laptop' ? 'laptop' : 'phone',
 				}));
 		},
@@ -792,6 +803,28 @@ export default {
 				...item,
 				previewUrl: item.filePath ? this.filePreviews[item.filePath] : item.previewUrl,
 			}));
+		},
+
+		incomingSidebarTransfers(): IncomingTransfer[] {
+			return this.inboundActiveRequests.map((item) => {
+				const total = Number(item.total_bytes ?? 0);
+				const ack = Number(item.ack_bytes ?? 0);
+				const hasBytes = total > 0;
+				const progress = hasBytes ? Math.min(100, Math.max(0, Math.round((ack / total) * 100))) : 0;
+				const fileName =
+					item.files && item.files.length > 0
+						? item.files.map((f) => f.split('/').pop() ?? f).join(', ')
+						: item.text_description || this.i18n.t('home.incoming_file');
+				return {
+					id: item.id,
+					sender: item.name,
+					fileName,
+					state: item.state ?? 'ReceivingFiles',
+					progress,
+					indeterminate: item.state === 'ReceivingFiles' && !hasBytes,
+					isTrusted: this.isTrusted(item.name),
+				};
+			});
 		},
 	},
 
@@ -850,7 +883,7 @@ export default {
 
 		async openFilePicker(append: boolean) {
 			const selected = await this.dialogOpen({
-				title: 'Seleziona file da inviare',
+				title: this.i18n.t('dialog.select_files'),
 				directory: false,
 				multiple: true,
 			});
@@ -875,11 +908,9 @@ export default {
 			const total = Number(item.total_bytes ?? 0);
 			const ack = Number(item.ack_bytes ?? 0);
 			if (total > 0) {
-				return Math.min(100, Math.max(5, Math.round((ack / total) * 100)));
+				return Math.min(100, Math.max(0, Math.round((ack / total) * 100)));
 			}
-			if (item.state === 'SendingFiles') return 45;
-			if (item.state === 'SentIntroduction') return 20;
-			return 10;
+			return 0;
 		},
 
 		outboundSizeLabel(item: DisplayedItem): string {
@@ -888,6 +919,10 @@ export default {
 		},
 
 		finishOutboundSuccess() {
+			if (this.outboundSuccessTimer) {
+				clearTimeout(this.outboundSuccessTimer);
+				this.outboundSuccessTimer = null;
+			}
 			if (this.completedOutboundRequest) {
 				this.removeRequest(this, this.completedOutboundRequest.id);
 			}
@@ -904,6 +939,10 @@ export default {
 		dismissReceiveNotification() {
 			this.receiveNotification = null;
 			if (this.receiveToastTimer) clearTimeout(this.receiveToastTimer);
+		},
+
+		clearReceivedHistory() {
+			this.receivedHistory = [];
 		},
 
 		async onSelectReceivedFile(file: ReceivedFile) {
@@ -923,6 +962,16 @@ export default {
 				const savedThemePref = await this.store.get<ThemePreference>(THEME_PREF_KEY);
 				if (savedThemePref === 'light' || savedThemePref === 'dark' || savedThemePref === 'system') {
 					this.themePreference = savedThemePref;
+				}
+
+				const savedXmlTheme = await this.store.get<string>(XML_THEME_KEY);
+				if (typeof savedXmlTheme === 'string' && savedXmlTheme.trim()) {
+					this.themeStore.setActiveTheme(savedXmlTheme.trim());
+				}
+
+				const savedLang = await this.store.get<string>(LANGUAGE_KEY);
+				if (typeof savedLang === 'string' && savedLang.trim()) {
+					this.i18n.setLanguage(savedLang.trim());
 				}
 
 				const savedDisplayName = await this.store.get<string>(DEVICE_DISPLAY_NAME_KEY);
@@ -960,12 +1009,32 @@ export default {
 			await this.store.save();
 		},
 
+		async setXmlTheme(id: string) {
+			this.themeStore.setActiveTheme(id);
+			await this.store.set(XML_THEME_KEY, id);
+			await this.store.save();
+		},
+
+		async setLanguage(code: string) {
+			this.i18n.setLanguage(code);
+			await this.store.set(LANGUAGE_KEY, code);
+			await this.store.save();
+		},
+
 		async saveCustomDeviceName(newName: string) {
 			this.customDeviceName = newName.trim();
 			this.renameModalOpen = false;
 			await this.store.set(DEVICE_DISPLAY_NAME_KEY, this.customDeviceName);
 			await this.store.save();
-			this.toastStore.addToast(`Nome dispositivo aggiornato: ${this.customDeviceName}`, ToastType.Success);
+			try {
+				await invoke('change_device_name', { name: this.customDeviceName });
+			} catch (e) {
+				console.error('Error syncing device name to backend', e);
+			}
+			this.toastStore.addToast(
+				this.i18n.t('toast.device_renamed', { name: this.displayDeviceName }),
+				ToastType.Success
+			);
 		},
 
 		isTrusted(name: string): boolean {
@@ -979,7 +1048,7 @@ export default {
 			this.trustedDevices = [...this.trustedDevices, clean];
 			await this.store.set(TRUSTED_KEY, this.trustedDevices);
 			await this.store.save();
-			this.toastStore.addToast(`"${clean}" aggiunto ai dispositivi fidati`, ToastType.Success);
+			this.toastStore.addToast(this.i18n.t('toast.trusted_added', { name: clean }), ToastType.Success);
 		},
 
 		async removeTrustedDevice(name: string) {
@@ -1033,28 +1102,28 @@ export default {
 			try {
 				const paths = await invoke<string[]>('read_clipboard_for_send');
 				if (!paths || paths.length === 0) {
-					this.toastStore.addToast('Nessun file o contenuto negli appunti', ToastType.Info);
+					this.toastStore.addToast(this.i18n.t('toast.clipboard_empty'), ToastType.Info);
 					return;
 				}
 				await this.setQueuedPaths(paths, false);
 				this.toastStore.addToast(
 					paths.length === 1
-						? `Pronto a inviare: ${paths[0].split('/').pop()}`
-						: `Pronto a inviare ${paths.length} file dagli appunti`,
+						? this.i18n.t('toast.ready_single', { name: paths[0].split('/').pop() ?? '' })
+						: this.i18n.t('toast.ready_multi', { count: paths.length }),
 					ToastType.Success
 				);
 			} catch (err) {
 				console.error('Ctrl+V paste failed', err);
-				this.toastStore.addToast('Errore lettura appunti', ToastType.Error);
+				this.toastStore.addToast(this.i18n.t('toast.clipboard_error'), ToastType.Error);
 			}
 		},
 
 		writeToClipboard: async function (text: string) {
 			try {
 				await writeText(text);
-				this.toastStore.addToast('Copiato negli appunti', ToastType.Success);
+				this.toastStore.addToast(this.i18n.t('toast.copied'), ToastType.Success);
 			} catch (e) {
-				this.toastStore.addToast('Errore durante la copia', ToastType.Error);
+				this.toastStore.addToast(this.i18n.t('toast.copy_error'), ToastType.Error);
 				console.error('Error copying text', e);
 			}
 		},
@@ -1063,7 +1132,7 @@ export default {
 			try {
 				await open(url);
 			} catch (e) {
-				this.toastStore.addToast('Impossibile aprire questo URI', ToastType.Error);
+				this.toastStore.addToast(this.i18n.t('toast.uri_error'), ToastType.Error);
 				console.error('Error opening URL', e);
 			}
 		},
@@ -1158,52 +1227,6 @@ export default {
 	color: var(--qs-text-secondary);
 }
 
-.qs-inbound-stack {
-	display: flex;
-	flex-direction: column;
-	gap: 10px;
-	margin-bottom: 16px;
-}
-
-.qs-inbound-card {
-	padding: 14px 16px;
-	border-radius: var(--qs-radius-panel);
-	border: 1px solid var(--qs-border);
-	background-color: var(--qs-bg-surface);
-}
-
-.qs-inbound-card__top {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 14px;
-	flex-wrap: wrap;
-}
-
-.qs-inbound-card__copy {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	min-width: 0;
-}
-
-.qs-inbound-card__title {
-	font-size: 14px;
-	font-weight: 600;
-	color: var(--qs-text-primary);
-}
-
-.qs-inbound-card__sub {
-	font-size: 12px;
-	color: var(--qs-text-secondary);
-}
-
-.qs-inbound-actions {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-}
-
 .qs-action-btn {
 	height: 32px;
 	padding: 0 12px;
@@ -1214,11 +1237,5 @@ export default {
 	font-size: 12px;
 	font-weight: 600;
 	cursor: pointer;
-}
-
-.qs-action-btn--primary {
-	border-color: transparent;
-	background-color: var(--qs-btn-primary-bg);
-	color: var(--qs-btn-primary-text);
 }
 </style>

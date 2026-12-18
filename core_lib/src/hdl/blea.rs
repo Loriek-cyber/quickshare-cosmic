@@ -292,9 +292,8 @@ pub struct ReceiverAdvertiser {
     adapter: Arc<bluer::Adapter>,
     endpoint_id: [u8; 4],
     device_type: u8,
-    device_name: String,
     l2cap_psm: Option<u16>,
-    /// Shared slot-0 advert buffer updated whenever visibility flips between Everyone and SelfShare.
+    /// Shared slot-0 advert buffer updated whenever visibility or device name changes.
     slot0_advert: Arc<std::sync::RwLock<Vec<u8>>>,
 }
 
@@ -302,7 +301,6 @@ impl ReceiverAdvertiser {
     pub async fn new(
         endpoint_id: [u8; 4],
         device_type: u8,
-        device_name: &str,
         l2cap_psm: Option<u16>,
         slot0_advert: Arc<std::sync::RwLock<Vec<u8>>>,
     ) -> Result<Self, anyhow::Error> {
@@ -314,7 +312,6 @@ impl ReceiverAdvertiser {
             adapter: Arc::new(adapter),
             endpoint_id,
             device_type,
-            device_name: device_name.to_string(),
             l2cap_psm,
             slot0_advert,
         })
@@ -327,10 +324,11 @@ impl ReceiverAdvertiser {
     const CYCLE_GRACE: Duration = Duration::from_millis(1500);
 
     fn build_payloads(&self, _vis: Visibility) -> Vec<(&'static str, Vec<u8>)> {
+        let device_name = crate::get_device_name();
         let full_advert = receiver_service_data(
             self.endpoint_id,
             self.device_type,
-            &self.device_name,
+            &device_name,
             self.l2cap_psm,
             None,
         );
@@ -354,6 +352,7 @@ impl ReceiverAdvertiser {
     pub async fn run(
         &self,
         mut visibility: watch::Receiver<Visibility>,
+        mut device_name_rx: watch::Receiver<String>,
         ctk: CancellationToken,
     ) -> Result<(), anyhow::Error> {
         info!(
@@ -372,10 +371,17 @@ impl ReceiverAdvertiser {
                             return Ok(());
                         }
                     }
+                    changed = device_name_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                        let _ = device_name_rx.borrow_and_update();
+                    }
                 }
             }
 
             let cur_vis = *visibility.borrow();
+            let _ = device_name_rx.borrow_and_update();
             let payloads = self.build_payloads(cur_vis);
             info!(
                 "{RX_INNER_NAME}: registering BLE receiver advert for visibility={cur_vis:?}"
@@ -422,6 +428,14 @@ impl ReceiverAdvertiser {
                             info!("{RX_INNER_NAME}: visibility changed {cur_vis:?} -> {new_vis:?}; re-registering");
                             break;
                         }
+                    }
+                    changed = device_name_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                        let new_name = device_name_rx.borrow_and_update().clone();
+                        info!("{RX_INNER_NAME}: device name changed to '{new_name}'; re-registering");
+                        break;
                     }
                     _ = tokio::time::sleep(watch_wait) => {
                         if cycle_pending && !scanning_suppressed() {

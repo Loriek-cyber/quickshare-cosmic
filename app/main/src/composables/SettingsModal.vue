@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, type PropType } from 'vue';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { invoke } from '@tauri-apps/api/core';
+import { open } from '@tauri-apps/plugin-shell';
 import { getThemeAssets } from '@design/assets';
 import SettingsSidebar from '@design/components/SettingsSidebar.vue';
 import ThemePreviewCard from '@design/components/ThemePreviewCard.vue';
@@ -14,14 +16,8 @@ import {
 	type ThemePreference,
 	type UriRule,
 } from '@design/types/design';
-import { utils } from '../vue_lib';
+import { useI18nStore, useThemeStore, utils } from '../vue_lib';
 import type { TauriVM } from '../vue_lib/helper/ParamsHelper';
-
-export interface ThemeDef {
-	id: string;
-	name: string;
-	colors: Record<string, string>;
-}
 
 const props = defineProps({
 	vm: {
@@ -70,6 +66,8 @@ const emit = defineEmits<{
 	close: [];
 	'open-rename': [];
 	'set-theme-preference': [value: ThemePreference];
+	'set-xml-theme': [id: string];
+	'set-language': [code: string];
 	'add-trusted-device': [name: string];
 	'remove-trusted-device': [name: string];
 	'set-uri-behavior': [mode: 'ask' | 'copy' | 'open'];
@@ -78,6 +76,9 @@ const emit = defineEmits<{
 	'set-auto-copy-max-mb': [value: number];
 	'set-auto-clear-minutes': [value: number];
 }>();
+
+const i18n = useI18nStore();
+const themeStore = useThemeStore();
 
 const activeSection = ref<SettingsSection>('general');
 const uriModalOpen = ref(false);
@@ -88,14 +89,14 @@ const appWindow = getCurrentWindow();
 const assets = computed(() => getThemeAssets(props.resolvedTheme));
 
 const themeLabel = computed(() => {
-	switch (props.themePreference) {
-		case 'dark':
-			return 'Scuro';
-		case 'system':
-			return 'Sistema';
-		default:
-			return 'Chiaro';
-	}
+	const modeText =
+		props.themePreference === 'dark'
+			? i18n.t('theme.dark')
+			: props.themePreference === 'system'
+				? i18n.t('theme.system')
+				: i18n.t('theme.light');
+	const xmlName = themeStore.activeTheme?.name;
+	return xmlName ? `${xmlName} · ${modeText}` : modeText;
 });
 
 const downloadFolderLabel = computed(() => {
@@ -122,7 +123,7 @@ function startDrag(e: MouseEvent) {
 function openDownloadPicker() {
 	props.vm
 		.dialogOpen({
-			title: 'Seleziona cartella di destinazione',
+			title: i18n.t('dialog.select_folder'),
 			directory: true,
 			multiple: false,
 		})
@@ -130,6 +131,28 @@ function openDownloadPicker() {
 			if (el === null) return;
 			await utils.setDownloadPath(props.vm, el as string);
 		});
+}
+
+async function openThemesFolder() {
+	try {
+		const dir = await invoke<string>('get_themes_dir');
+		await open(dir);
+	} catch (e) {
+		console.error('Failed to open themes folder', e);
+	}
+}
+
+async function openLanguagesFolder() {
+	try {
+		const dir = await invoke<string>('get_languages_dir');
+		await open(dir);
+	} catch (e) {
+		console.error('Failed to open languages folder', e);
+	}
+}
+
+async function reloadThemes() {
+	await themeStore.loadThemes();
 }
 
 function submitTrusted() {
@@ -149,7 +172,7 @@ function submitTrusted() {
 			mode="settings"
 			:theme="resolvedTheme"
 			:device-name="deviceName"
-			title="Impostazioni"
+			:title="i18n.t('window.settings')"
 			@mousedown="startDrag"
 			@close="appWindow.close()"
 			@minimize="appWindow.minimize()"
@@ -165,54 +188,88 @@ function submitTrusted() {
 			<main v-if="activeSection === 'general'" class="qs-settings-main">
 				<div class="qs-settings-scroll">
 					<header class="qs-settings-header">
-						<h1 class="qs-settings-header__title">Generali</h1>
+						<h1 class="qs-settings-header__title">{{ i18n.t('settings.general_title') }}</h1>
 						<p class="qs-settings-header__subtitle">
-							Gestisci il nome del dispositivo, l’aspetto, i file ricevuti e gli appunti.
+							{{ i18n.t('settings.general_sub') }}
 						</p>
 					</header>
 
 					<div class="qs-card-row">
 						<div class="qs-row-copy">
-							<span class="qs-row-title qs-row-title--strong">Nome del dispositivo</span>
-							<span class="qs-row-desc">Visibile agli altri dispositivi durante la condivisione.</span>
+							<span class="qs-row-title qs-row-title--strong">{{ i18n.t('settings.device_name') }}</span>
+							<span class="qs-row-desc">{{ i18n.t('settings.device_name_desc') }}</span>
 						</div>
 						<div class="qs-row-right">
 							<span class="qs-row-value">{{ deviceName }}</span>
 							<button type="button" class="qs-btn-outline-sm" @click="emit('open-rename')">
-								Rinomina…
+								{{ i18n.t('settings.rename_btn') }}
 							</button>
 						</div>
 					</div>
 
 					<section class="qs-group">
-						<h2 class="qs-group__heading">ASPETTO</h2>
-						<button
-							type="button"
-							class="qs-card-row qs-card-row--clickable"
-							@click="activeSection = 'themes'">
-							<span class="qs-row-title qs-row-title--lg">Tema</span>
-							<span class="qs-fake-select">
-								<span>{{ themeLabel }}</span>
-								<img :src="assets.chevronDown" alt="" width="15" height="15">
-							</span>
-						</button>
+						<h2 class="qs-group__heading">{{ i18n.t('settings.appearance_heading') }}</h2>
+						<div class="qs-card-stack">
+							<button
+								type="button"
+								class="qs-stack-row qs-stack-row--clickable"
+								@click="activeSection = 'themes'">
+								<span class="qs-row-title qs-row-title--lg">{{ i18n.t('settings.theme_row') }}</span>
+								<span class="qs-fake-select">
+									<span class="qs-fake-select__text">{{ themeLabel }}</span>
+									<img :src="assets.chevronDown" alt="" width="15" height="15">
+								</span>
+							</button>
+
+							<div class="qs-stack-divider" />
+
+							<div class="qs-stack-row qs-stack-row--tall">
+								<div class="qs-row-copy">
+									<span class="qs-row-title">{{ i18n.t('settings.language_row') }}</span>
+									<span class="qs-row-desc">{{ i18n.t('settings.language_desc') }}</span>
+								</div>
+								<div class="qs-row-right">
+									<button
+										type="button"
+										class="qs-btn-outline-sm"
+										@click="openLanguagesFolder">
+										{{ i18n.t('settings.open_languages_folder') }}
+									</button>
+									<div class="qs-lang-select">
+										<select
+											class="qs-lang-select__input"
+											:value="i18n.currentCode"
+											:aria-label="i18n.t('settings.language_row')"
+											@change="emit('set-language', ($event.target as HTMLSelectElement).value)">
+											<option
+												v-for="lang in i18n.languages"
+												:key="lang.code"
+												:value="lang.code">
+												{{ lang.name }}
+											</option>
+										</select>
+										<img :src="assets.chevronDown" alt="" width="14" height="14" class="qs-lang-select__chevron">
+									</div>
+								</div>
+							</div>
+						</div>
 					</section>
 
 					<section class="qs-group">
-						<h2 class="qs-group__heading">FILE RICEVUTI</h2>
+						<h2 class="qs-group__heading">{{ i18n.t('settings.received_heading') }}</h2>
 						<div class="qs-card-stack">
 							<div class="qs-stack-row qs-stack-row--tall">
 								<div class="qs-row-copy">
-									<span class="qs-row-title">Limite per la copia diretta</span>
+									<span class="qs-row-title">{{ i18n.t('settings.direct_copy_limit') }}</span>
 									<span class="qs-row-desc">
-										Fino al limite, copia negli appunti. Oltre il limite, salva su disco.
+										{{ i18n.t('settings.direct_copy_desc') }}
 									</span>
 								</div>
 								<div class="qs-number-select">
 									<select
 										class="qs-number-select__input"
 										:value="autoCopyMaxMb"
-										aria-label="Limite per la copia diretta in MB"
+										:aria-label="i18n.t('settings.direct_copy_limit')"
 										@change="emit('set-auto-copy-max-mb', Number(($event.target as HTMLSelectElement).value))">
 										<option v-for="mb in limitOptions" :key="mb" :value="mb">
 											{{ mb }}
@@ -225,11 +282,11 @@ function submitTrusted() {
 							<div class="qs-stack-divider" />
 
 							<div class="qs-stack-row">
-								<span class="qs-row-title">Cartella di salvataggio</span>
+								<span class="qs-row-title">{{ i18n.t('settings.save_folder') }}</span>
 								<button
 									type="button"
 									class="qs-folder-btn"
-									:title="vm.downloadPath ?? 'Cartella Scaricati predefinita'"
+									:title="vm.downloadPath ?? i18n.t('settings.default_downloads')"
 									@click="openDownloadPicker">
 									<span class="qs-folder-btn__text">{{ downloadFolderLabel }}</span>
 									<img :src="assets.chevronDown" alt="" width="15" height="15">
@@ -239,69 +296,69 @@ function submitTrusted() {
 							<div class="qs-stack-divider" />
 
 							<div class="qs-stack-row">
-								<span class="qs-row-title">Copia automaticamente i file ricevuti</span>
+								<span class="qs-row-title">{{ i18n.t('settings.auto_copy_files') }}</span>
 								<ToggleSwitch
 									:model-value="autoCopyFiles"
 									:theme="resolvedTheme"
-									aria-label="Copia automaticamente i file ricevuti"
+									:aria-label="i18n.t('settings.auto_copy_files')"
 									@update:model-value="emit('set-auto-copy-files', $event)" />
 							</div>
 
 							<div class="qs-stack-divider" />
 
 							<div class="qs-stack-row">
-								<span class="qs-row-title">Mantieni in background alla chiusura</span>
+								<span class="qs-row-title">{{ i18n.t('settings.keep_background') }}</span>
 								<ToggleSwitch
 									:model-value="!vm.realclose"
 									:theme="resolvedTheme"
-									aria-label="Mantieni in background alla chiusura"
+									:aria-label="i18n.t('settings.keep_background')"
 									@update:model-value="utils.setRealClose(vm, !$event)" />
 							</div>
 						</div>
 					</section>
 
 					<section class="qs-group">
-						<h2 class="qs-group__heading">APPUNTI E PULIZIA</h2>
+						<h2 class="qs-group__heading">{{ i18n.t('settings.clipboard_heading') }}</h2>
 						<div class="qs-card-stack">
 							<div class="qs-stack-row">
-								<span class="qs-row-title">Copia automaticamente il testo ricevuto</span>
+								<span class="qs-row-title">{{ i18n.t('settings.auto_copy_text') }}</span>
 								<ToggleSwitch
 									:model-value="autoCopyText"
 									:theme="resolvedTheme"
-									aria-label="Copia automaticamente il testo ricevuto"
+									:aria-label="i18n.t('settings.auto_copy_text')"
 									@update:model-value="emit('set-auto-copy-text', $event)" />
 							</div>
 
 							<div class="qs-stack-divider" />
 
 							<div class="qs-stack-row">
-								<span class="qs-row-title">Rimuovi i trasferimenti completati dopo 10 min</span>
+								<span class="qs-row-title">{{ i18n.t('settings.auto_clear_10m') }}</span>
 								<ToggleSwitch
 									:model-value="autoClearMinutes > 0"
 									:theme="resolvedTheme"
-									aria-label="Rimuovi i trasferimenti completati dopo 10 min"
+									:aria-label="i18n.t('settings.auto_clear_10m')"
 									@update:model-value="emit('set-auto-clear-minutes', $event ? 10 : 0)" />
 							</div>
 
 							<div class="qs-stack-divider" />
 
 							<div class="qs-stack-row">
-								<span class="qs-row-title">Avvia al login</span>
+								<span class="qs-row-title">{{ i18n.t('settings.autostart') }}</span>
 								<ToggleSwitch
 									:model-value="vm.autostart"
 									:theme="resolvedTheme"
-									aria-label="Avvia al login"
+									:aria-label="i18n.t('settings.autostart')"
 									@update:model-value="utils.setAutoStart(vm, $event)" />
 							</div>
 
 							<div class="qs-stack-divider" />
 
 							<div class="qs-stack-row">
-								<span class="qs-row-title">Avvia minimizzato</span>
+								<span class="qs-row-title">{{ i18n.t('settings.start_minimized') }}</span>
 								<ToggleSwitch
 									:model-value="vm.startminimized"
 									:theme="resolvedTheme"
-									aria-label="Avvia minimizzato"
+									:aria-label="i18n.t('settings.start_minimized')"
 									@update:model-value="utils.setStartMinimized(vm, $event)" />
 							</div>
 						</div>
@@ -310,10 +367,10 @@ function submitTrusted() {
 
 				<footer class="qs-settings-footer">
 					<button type="button" class="qs-btn-footer-secondary" @click="uriModalOpen = true">
-						Gestisci URI…
+						{{ i18n.t('settings.manage_uri') }}
 					</button>
 					<button type="button" class="qs-btn-footer-primary" @click="emit('close')">
-						Chiudi
+						{{ i18n.t('settings.close') }}
 					</button>
 				</footer>
 			</main>
@@ -321,22 +378,98 @@ function submitTrusted() {
 			<!-- SECTION 2: TEMI -->
 			<main v-else-if="activeSection === 'themes'" class="qs-settings-main">
 				<div class="qs-settings-scroll qs-themes-content">
-					<h1 class="qs-settings-header__title qs-themes-title">Temi</h1>
+					<header class="qs-settings-header">
+						<h1 class="qs-settings-header__title">{{ i18n.t('settings.themes_title') }}</h1>
+					</header>
 
-					<div class="qs-themes-grid" role="radiogroup" aria-label="Selezione tema">
-						<ThemePreviewCard
-							v-for="opt in (['light', 'dark', 'system'] as ThemePreference[])"
-							:key="opt"
-							:option="opt"
-							:selected="themePreference === opt"
-							:theme="resolvedTheme"
-							@select="emit('set-theme-preference', $event)" />
-					</div>
+					<section class="qs-group">
+						<h2 class="qs-group__heading">{{ i18n.t('settings.themes_mode_heading') }}</h2>
+						<div class="qs-themes-grid" role="radiogroup" :aria-label="i18n.t('theme.select_aria')">
+							<ThemePreviewCard
+								v-for="opt in (['light', 'dark', 'system'] as ThemePreference[])"
+								:key="opt"
+								:option="opt"
+								:selected="themePreference === opt"
+								:theme="resolvedTheme"
+								@select="emit('set-theme-preference', $event)" />
+						</div>
+					</section>
+
+					<section class="qs-group qs-xml-themes-section">
+						<div class="qs-xml-themes-header">
+							<div>
+								<h2 class="qs-group__heading">{{ i18n.t('settings.themes_xml_heading') }}</h2>
+								<p class="qs-row-desc">{{ i18n.t('settings.themes_xml_sub') }}</p>
+							</div>
+							<div class="qs-row-right">
+								<button type="button" class="qs-btn-outline-sm" @click="reloadThemes">
+									{{ i18n.t('settings.themes_reload') }}
+								</button>
+								<button type="button" class="qs-btn-outline-sm" @click="openThemesFolder">
+									{{ i18n.t('settings.themes_open_folder') }}
+								</button>
+							</div>
+						</div>
+
+						<div class="qs-xml-grid" role="radiogroup" :aria-label="i18n.t('settings.themes_xml_heading')">
+							<button
+								v-for="tdef in themeStore.themes"
+								:key="tdef.id"
+								type="button"
+								role="radio"
+								class="qs-xml-card"
+								:class="{ 'is-selected': themeStore.activeThemeId === tdef.id }"
+								:aria-checked="themeStore.activeThemeId === tdef.id"
+								@click="emit('set-xml-theme', tdef.id)">
+								<div class="qs-xml-preview" aria-hidden="true">
+									<div
+										class="qs-xml-half"
+										:style="{ backgroundColor: tdef.light.bg_window || '#ffffff' }">
+										<span
+											class="qs-xml-surface"
+											:style="{
+												backgroundColor: tdef.light.bg_surface || '#fafafa',
+												borderColor: tdef.light.border || '#dedede',
+											}">
+											<span
+												class="qs-xml-bar"
+												:style="{ backgroundColor: tdef.light.text_primary || '#171717' }" />
+											<span
+												class="qs-xml-pill"
+												:style="{ backgroundColor: tdef.light.btn_primary_bg || '#1c1c1c' }" />
+										</span>
+									</div>
+									<div
+										class="qs-xml-half"
+										:style="{ backgroundColor: tdef.dark.bg_window || '#101010' }">
+										<span
+											class="qs-xml-surface"
+											:style="{
+												backgroundColor: tdef.dark.bg_surface || '#181818',
+												borderColor: tdef.dark.border || '#353535',
+											}">
+											<span
+												class="qs-xml-bar"
+												:style="{ backgroundColor: tdef.dark.text_primary || '#f5f5f5' }" />
+											<span
+												class="qs-xml-pill"
+												:style="{ backgroundColor: tdef.dark.btn_primary_bg || '#f2f2f2' }" />
+										</span>
+									</div>
+								</div>
+
+								<div class="qs-xml-card__footer">
+									<span class="qs-xml-card__name">{{ tdef.name }}</span>
+									<span class="qs-xml-card__file">{{ tdef.id }}.xml</span>
+								</div>
+							</button>
+						</div>
+					</section>
 				</div>
 
 				<footer class="qs-settings-footer qs-settings-footer--end">
 					<button type="button" class="qs-btn-footer-primary" @click="emit('close')">
-						Chiudi
+						{{ i18n.t('settings.close') }}
 					</button>
 				</footer>
 			</main>
@@ -345,9 +478,9 @@ function submitTrusted() {
 			<main v-else class="qs-settings-main">
 				<div class="qs-settings-scroll qs-trusted-content">
 					<header class="qs-settings-header">
-						<h1 class="qs-settings-header__title">Dispositivi fidati</h1>
+						<h1 class="qs-settings-header__title">{{ i18n.t('settings.trusted_title') }}</h1>
 						<p class="qs-settings-header__subtitle">
-							Accetta automaticamente le richieste da questi dispositivi.
+							{{ i18n.t('settings.trusted_sub') }}
 						</p>
 					</header>
 
@@ -355,14 +488,14 @@ function submitTrusted() {
 						<input
 							v-model="newDeviceName"
 							type="text"
-							placeholder="Aggiungi dispositivo (es. Pixel di Alex, Laptop di casa…)"
+							:placeholder="i18n.t('settings.trusted_placeholder')"
 							class="qs-trusted-input">
 						<button type="submit" class="qs-btn-footer-primary">
-							Aggiungi
+							{{ i18n.t('settings.trusted_add') }}
 						</button>
 					</form>
 
-					<h2 class="qs-group__heading">DISPOSITIVI AUTORIZZATI</h2>
+					<h2 class="qs-group__heading">{{ i18n.t('settings.trusted_heading') }}</h2>
 
 					<div v-if="trustedDevices.length > 0" class="qs-card-stack">
 						<template v-for="(dev, index) in trustedDevices" :key="dev">
@@ -373,26 +506,26 @@ function submitTrusted() {
 								</span>
 								<div class="qs-trusted-row__meta">
 									<span class="qs-trusted-row__name">{{ dev }}</span>
-									<span class="qs-trusted-row__sub">Dispositivo autorizzato</span>
+									<span class="qs-trusted-row__sub">{{ i18n.t('settings.trusted_item_sub') }}</span>
 								</div>
 								<button
 									type="button"
 									class="qs-trusted-remove-btn"
 									@click="emit('remove-trusted-device', dev)">
-									Rimuovi
+									{{ i18n.t('settings.trusted_remove') }}
 								</button>
 							</div>
 						</template>
 					</div>
 
 					<div v-else class="qs-trusted-empty">
-						Nessun dispositivo autorizzato al momento.
+						{{ i18n.t('settings.trusted_empty') }}
 					</div>
 				</div>
 
 				<footer class="qs-settings-footer qs-settings-footer--end">
 					<button type="button" class="qs-btn-footer-primary" @click="emit('close')">
-						Chiudi
+						{{ i18n.t('settings.close') }}
 					</button>
 				</footer>
 			</main>
@@ -492,14 +625,6 @@ function submitTrusted() {
 	text-align: left;
 }
 
-.qs-card-row--clickable {
-	cursor: pointer;
-}
-
-.qs-card-row--clickable:hover {
-	border-color: var(--qs-border-strong);
-}
-
 .qs-card-stack {
 	display: flex;
 	flex-direction: column;
@@ -515,6 +640,20 @@ function submitTrusted() {
 	gap: 12px;
 	min-height: 36px;
 	padding: 5px 17px 5px 14px;
+	background: transparent;
+	border: 0;
+	width: 100%;
+	text-align: left;
+}
+
+.qs-stack-row--clickable {
+	min-height: 44px;
+	cursor: pointer;
+}
+
+.qs-stack-row--clickable:hover {
+	background-color: var(--qs-bg-control);
+	border-radius: var(--qs-radius-group) var(--qs-radius-group) 0 0;
 }
 
 .qs-stack-row--tall {
@@ -551,6 +690,7 @@ function submitTrusted() {
 }
 
 .qs-row-desc {
+	margin: 0;
 	font-size: 11px;
 	font-weight: 400;
 	line-height: 15px;
@@ -560,7 +700,7 @@ function submitTrusted() {
 .qs-row-right {
 	display: flex;
 	align-items: center;
-	gap: 12px;
+	gap: 10px;
 }
 
 .qs-row-value {
@@ -581,12 +721,18 @@ function submitTrusted() {
 	cursor: pointer;
 }
 
+.qs-btn-outline-sm:hover {
+	border-color: var(--qs-border-strong);
+}
+
 .qs-fake-select {
 	display: inline-flex;
 	align-items: center;
 	justify-content: space-between;
-	width: 132px;
-	height: 33px;
+	gap: 8px;
+	min-width: 148px;
+	max-width: 220px;
+	height: 31px;
 	padding: 0 10px;
 	border-radius: 8px;
 	border: 1px solid var(--qs-border);
@@ -594,6 +740,44 @@ function submitTrusted() {
 	font-size: 12px;
 	font-weight: 500;
 	color: var(--qs-text-primary);
+}
+
+.qs-fake-select__text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.qs-lang-select {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	min-width: 124px;
+	height: 28px;
+	border-radius: 7px;
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface-elevated);
+}
+
+.qs-lang-select__input {
+	width: 100%;
+	height: 100%;
+	padding: 0 26px 0 10px;
+	border: 0;
+	background: transparent;
+	color: var(--qs-text-primary);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 600;
+	appearance: none;
+	cursor: pointer;
+	outline: none;
+}
+
+.qs-lang-select__chevron {
+	position: absolute;
+	right: 8px;
+	pointer-events: none;
 }
 
 .qs-number-select {
@@ -651,14 +835,110 @@ function submitTrusted() {
 	white-space: nowrap;
 }
 
-.qs-themes-title {
-	margin-bottom: 48px;
-}
-
 .qs-themes-grid {
 	display: flex;
 	flex-wrap: wrap;
-	gap: 14px;
+	gap: 12px;
+}
+
+.qs-xml-themes-section {
+	margin-top: 12px;
+	gap: 10px;
+}
+
+.qs-xml-themes-header {
+	display: flex;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: 12px;
+	flex-wrap: wrap;
+}
+
+.qs-xml-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+	gap: 12px;
+}
+
+.qs-xml-card {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px;
+	border-radius: var(--qs-radius-panel);
+	border: 1px solid var(--qs-border);
+	background-color: var(--qs-bg-surface);
+	cursor: pointer;
+	text-align: left;
+	transition: border-color 0.15s ease;
+}
+
+.qs-xml-card:hover {
+	border-color: var(--qs-border-strong);
+}
+
+.qs-xml-card.is-selected {
+	border: 1.5px solid var(--qs-border-strong);
+}
+
+.qs-xml-preview {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	height: 62px;
+	border-radius: 8px;
+	overflow: hidden;
+	border: 1px solid var(--qs-border);
+}
+
+.qs-xml-half {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 7px;
+}
+
+.qs-xml-surface {
+	width: 100%;
+	height: 100%;
+	border-radius: 6px;
+	border: 1px solid;
+	padding: 6px;
+	display: flex;
+	flex-direction: column;
+	justify-content: space-between;
+}
+
+.qs-xml-bar {
+	display: block;
+	width: 70%;
+	height: 5px;
+	border-radius: 3px;
+	opacity: 0.85;
+}
+
+.qs-xml-pill {
+	display: block;
+	width: 46%;
+	height: 8px;
+	border-radius: 4px;
+}
+
+.qs-xml-card__footer {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 6px;
+}
+
+.qs-xml-card__name {
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--qs-text-primary);
+}
+
+.qs-xml-card__file {
+	font-size: 10px;
+	color: var(--qs-text-secondary);
 }
 
 .qs-trusted-form {

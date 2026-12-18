@@ -111,16 +111,19 @@ struct SessionFile {
 
 struct LocalSendHub {
     app: AppHandle,
-    alias: String,
     fingerprint: String,
     pending_consent: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     sessions: Mutex<HashMap<String, ActiveSession>>,
 }
 
 impl LocalSendHub {
+    fn current_alias(&self) -> String {
+        rqs_lib::get_device_name()
+    }
+
     fn device_info_response(&self) -> DeviceInfoResponse {
         DeviceInfoResponse {
-            alias: self.alias.clone(),
+            alias: self.current_alias(),
             version: PROTOCOL_VERSION.to_string(),
             device_model: "Linux".to_string(),
             device_type: "desktop".to_string(),
@@ -131,7 +134,7 @@ impl LocalSendHub {
 
     fn announcement(&self, announce: bool) -> DeviceAnnouncement {
         DeviceAnnouncement {
-            alias: self.alias.clone(),
+            alias: self.current_alias(),
             version: PROTOCOL_VERSION.to_string(),
             device_model: Some("Linux".to_string()),
             device_type: Some("desktop".to_string()),
@@ -220,12 +223,10 @@ fn default_download_dir(app: &AppHandle) -> PathBuf {
 }
 
 pub fn spawn_localsend_server(app: AppHandle) {
-    let alias = sys_metrics::host::get_hostname().unwrap_or_else(|_| "Linux".to_string());
     let fingerprint = next_id("rqs-ls-");
 
     let hub = Arc::new(LocalSendHub {
         app: app.clone(),
-        alias,
         fingerprint,
         pending_consent: Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()),

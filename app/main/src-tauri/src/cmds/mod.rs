@@ -1,3 +1,5 @@
+mod change_device_name;
+pub use change_device_name::*;
 mod change_download_path;
 pub use change_download_path::*;
 mod change_visibility;
@@ -16,5 +18,7 @@ mod clipboard;
 pub use clipboard::*;
 mod bluetooth;
 pub use bluetooth::*;
+mod languages;
+pub use languages::*;
 mod preview;
 pub use preview::*;

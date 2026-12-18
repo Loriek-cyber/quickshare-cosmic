@@ -20,7 +20,7 @@ export default defineConfig({
 	],
 	resolve: {
 		alias: {
-			'@design': path.resolve(__dirname, '../../design'),
+			'@design': path.resolve(__dirname, './src/design'),
 		},
 	},
 	clearScreen: false,
@@ -32,7 +32,6 @@ export default defineConfig({
 			allow: [
 				// Optionally, include other directories
 				path.resolve(__dirname),
-				path.resolve(__dirname, '../../design'),
 			]
 		}
 	},
