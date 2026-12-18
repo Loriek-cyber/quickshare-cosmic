@@ -2457,9 +2457,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             });
         }
 
+        // Validate crypto availability before launching the pipeline stages.
+        let stage_crypto = if self.plaintext_channel {
+            None
+        } else {
+            Some(
+                self.state
+                    .crypto
+                    .clone()
+                    .ok_or_else(|| anyhow!("session crypto not initialized"))?,
+            )
+        };
+        let initial_server_seq = self.state.server_seq;
+        let is_plaintext = self.plaintext_channel;
+
         // Stage 1 (Disk Prefetcher): read file chunks on a dedicated blocking
         // thread using a bounded pool of reusable buffers so disk I/O never
-        // stalls the async crypto/network loop.
+        // stalls encryption or network writes.
         const POOL_SIZE: usize = 8;
         let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<PrefetchedChunk>(POOL_SIZE);
         let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(POOL_SIZE);
@@ -2546,23 +2560,229 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             }
         });
 
+        // Stage 2 (Dedicated Crypto & Framing): runs AES-256-CBC + HMAC-SHA256
+        // and protobuf wire framing on a dedicated blocking thread in parallel
+        // with Stage 1 (disk) and Stage 3 (TCP socket writes), so total per-chunk
+        // latency is max(t_disk, t_crypto, t_net) instead of t_crypto + t_net.
+        enum EncodedFrame {
+            Wire {
+                buf: Vec<u8>,
+                seq: Option<i32>,
+                chunk_meta: Option<(i64, i64, bool)>,
+            },
+            Error(anyhow::Error),
+        }
+
+        const WIRE_POOL_SIZE: usize = 4;
+        let (wire_tx, mut wire_rx) = tokio::sync::mpsc::channel::<EncodedFrame>(WIRE_POOL_SIZE);
+        let (wire_free_tx, mut wire_free_rx) =
+            tokio::sync::mpsc::channel::<Vec<u8>>(WIRE_POOL_SIZE);
+        for _ in 0..WIRE_POOL_SIZE {
+            let _ = wire_free_tx.try_send(Vec::with_capacity(payload_buf_len + 512));
+        }
+        let pending_keepalive_acks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stage2_ka_acks = pending_keepalive_acks.clone();
+
+        let crypto_handle = tokio::task::spawn_blocking(move || {
+            use std::sync::atomic::Ordering;
+
+            let mut d2d_scratch: Vec<u8> = Vec::with_capacity(payload_buf_len + 256);
+            let mut next_seq = initial_server_seq;
+
+            let take_ka = |counter: &std::sync::atomic::AtomicUsize| -> bool {
+                let mut cur = counter.load(Ordering::Acquire);
+                while cur > 0 {
+                    match counter.compare_exchange_weak(
+                        cur,
+                        cur - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                false
+            };
+
+            let flush_keepalive_acks = |next_seq: &mut i32,
+                                        d2d_scratch: &mut Vec<u8>,
+                                        wire_free_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+                                        wire_tx: &tokio::sync::mpsc::Sender<EncodedFrame>|
+             -> bool {
+                while take_ka(&stage2_ka_acks) {
+                    let Some(mut wire) = wire_free_rx.blocking_recv() else {
+                        return false;
+                    };
+                    let ack_frame = location_nearby_connections::OfflineFrame {
+                        version: Some(
+                            location_nearby_connections::offline_frame::Version::V1.into(),
+                        ),
+                        v1: Some(location_nearby_connections::V1Frame {
+                            r#type: Some(FrameType::KeepAlive.into()),
+                            keep_alive: Some(KeepAliveFrame { ack: Some(true) }),
+                            ..Default::default()
+                        }),
+                    };
+                    let seq = if let Some(ref crypto) = stage_crypto {
+                        *next_seq += 1;
+                        let s = *next_seq;
+                        if let Err(e) =
+                            crypto.encode_offline_frame_wire(s, &ack_frame, d2d_scratch, &mut wire)
+                        {
+                            let _ = wire_tx.blocking_send(EncodedFrame::Error(e));
+                            return false;
+                        }
+                        Some(s)
+                    } else {
+                        let raw_len = ack_frame.encoded_len();
+                        wire.clear();
+                        wire.reserve(4 + raw_len);
+                        wire.extend_from_slice(&(raw_len as u32).to_be_bytes());
+                        if let Err(e) = ack_frame.encode(&mut wire) {
+                            let _ = wire_tx.blocking_send(EncodedFrame::Error(e.into()));
+                            return false;
+                        }
+                        None
+                    };
+                    if wire_tx
+                        .blocking_send(EncodedFrame::Wire {
+                            buf: wire,
+                            seq,
+                            chunk_meta: None,
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            while let Some(next_chunk) = ready_rx.blocking_recv() {
+                if !flush_keepalive_acks(
+                    &mut next_seq,
+                    &mut d2d_scratch,
+                    &mut wire_free_rx,
+                    &wire_tx,
+                ) {
+                    return;
+                }
+
+                match next_chunk {
+                    PrefetchedChunk::Error(e) => {
+                        let _ = wire_tx.blocking_send(EncodedFrame::Error(e));
+                        return;
+                    }
+                    PrefetchedChunk::Data {
+                        file_id,
+                        header_idx,
+                        offset,
+                        index,
+                        buf,
+                    } => {
+                        let Some(mut wire) = wire_free_rx.blocking_recv() else {
+                            return;
+                        };
+                        let seq = if is_plaintext {
+                            None
+                        } else {
+                            next_seq += 1;
+                            Some(next_seq)
+                        };
+                        let body_len = buf.len() as i64;
+                        crate::hdl::crypto::encode_file_chunk_wire_into(
+                            stage_crypto.as_ref(),
+                            seq.unwrap_or(0),
+                            &preencoded_headers[header_idx],
+                            offset,
+                            0,
+                            index,
+                            &buf,
+                            &mut d2d_scratch,
+                            &mut wire,
+                        );
+                        // Recycle raw disk buffer immediately back to Stage 1
+                        let _ = free_tx.try_send(buf);
+                        if wire_tx
+                            .blocking_send(EncodedFrame::Wire {
+                                buf: wire,
+                                seq,
+                                chunk_meta: Some((file_id, body_len, false)),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    PrefetchedChunk::LastChunk {
+                        file_id,
+                        header_idx,
+                        total_size,
+                        index,
+                    } => {
+                        let Some(mut wire) = wire_free_rx.blocking_recv() else {
+                            return;
+                        };
+                        let seq = if is_plaintext {
+                            None
+                        } else {
+                            next_seq += 1;
+                            Some(next_seq)
+                        };
+                        crate::hdl::crypto::encode_file_chunk_wire_into(
+                            stage_crypto.as_ref(),
+                            seq.unwrap_or(0),
+                            &preencoded_headers[header_idx],
+                            total_size,
+                            1, // lastChunk
+                            index,
+                            &[],
+                            &mut d2d_scratch,
+                            &mut wire,
+                        );
+                        if wire_tx
+                            .blocking_send(EncodedFrame::Wire {
+                                buf: wire,
+                                seq,
+                                chunk_meta: Some((file_id, 0, true)),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Stage 3 (Async Network Writer): continuously drains pre-encrypted
+        // wire frames into the socket while concurrently reading peer control
+        // frames and honoring UI cancellation.
         let socket = self.socket.take().ok_or_else(|| anyhow!("socket closed"))?;
         let (mut rd, mut wr) = tokio::io::split(socket);
 
-        let mut d2d_scratch: Vec<u8> = Vec::with_capacity(payload_buf_len + 256);
-        let mut tx_buf: Vec<u8> = Vec::with_capacity(payload_buf_len + 512);
+        let mut tx_buf: Option<Vec<u8>> = None;
         let mut tx_pos: usize = 0;
+        let mut tx_seq: Option<i32> = None;
         // Metadata for the frame currently being written: `(file_id, data_bytes, is_last_chunk)`
         let mut tx_chunk_meta: Option<(i64, i64, bool)> = None;
-        let mut pending_keepalive_acks: usize = 0;
         let mut ui_cancel_requested = false;
         let mut rx_closed = false;
         let mut write_deadline = tokio::time::Instant::now() + CHUNK_WRITE_TIMEOUT;
 
         let result: Result<(), anyhow::Error> = async {
             loop {
-                // 1. If the previous wire frame finished writing, commit its progress and build the next one.
-                if tx_pos >= tx_buf.len() {
+                // 1. If the previous wire frame finished writing, recycle its buffer,
+                //    commit `server_seq` + progress, and pull the next ready frame.
+                let need_next = tx_buf.as_ref().is_none_or(|b| tx_pos >= b.len());
+                if need_next {
+                    if let Some(done_buf) = tx_buf.take() {
+                        let _ = wire_free_tx.try_send(done_buf);
+                    }
+                    if let Some(seq) = tx_seq.take() {
+                        self.state.server_seq = seq;
+                    }
                     if let Some((fid, chunk_bytes, is_last)) = tx_chunk_meta.take() {
                         if chunk_bytes > 0 {
                             let now = tokio::time::Instant::now();
@@ -2597,97 +2817,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                         }
                     }
 
-                    // Priority 1: reply to any queued KeepAlive pings before the next file chunk.
-                    if pending_keepalive_acks > 0 {
-                        pending_keepalive_acks -= 1;
-                        let ack_frame = location_nearby_connections::OfflineFrame {
-                            version: Some(
-                                location_nearby_connections::offline_frame::Version::V1.into(),
-                            ),
-                            v1: Some(location_nearby_connections::V1Frame {
-                                r#type: Some(FrameType::KeepAlive.into()),
-                                keep_alive: Some(KeepAliveFrame { ack: Some(true) }),
-                                ..Default::default()
-                            }),
-                        };
-                        self.encode_offline_wire_frame_into(&ack_frame, &mut d2d_scratch, &mut tx_buf)
-                            .await?;
-                        tx_pos = 0;
-                        write_deadline = tokio::time::Instant::now() + CHUNK_WRITE_TIMEOUT;
-                    } else {
-                        // Priority 2: pull the next prefetched file chunk and encode in-place.
-                        let Some(next_chunk) = ready_rx.recv().await else {
-                            break; // All files & lastChunks completely written!
-                        };
-                        let seq = if self.plaintext_channel {
-                            0
-                        } else {
-                            self.get_server_seq_inc().await
-                        };
-                        let crypto = if self.plaintext_channel {
-                            None
-                        } else {
-                            Some(
-                                self.state
-                                    .crypto
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow!("session crypto not initialized"))?,
-                            )
-                        };
-
-                        match next_chunk {
-                            PrefetchedChunk::Error(e) => return Err(e),
-                            PrefetchedChunk::Data {
-                                file_id,
-                                header_idx,
-                                offset,
-                                index,
-                                buf,
-                            } => {
-                                let body_len = buf.len() as i64;
-                                tx_chunk_meta = Some((file_id, body_len, false));
-                                crate::hdl::crypto::encode_file_chunk_wire_into(
-                                    crypto,
-                                    seq,
-                                    &preencoded_headers[header_idx],
-                                    offset,
-                                    0,
-                                    index,
-                                    &buf,
-                                    &mut d2d_scratch,
-                                    &mut tx_buf,
-                                );
-                                // Recycle buffer immediately back to the disk prefetcher
-                                let _ = free_tx.try_send(buf);
-                            }
-                            PrefetchedChunk::LastChunk {
-                                file_id,
-                                header_idx,
-                                total_size,
-                                index,
-                            } => {
-                                tx_chunk_meta = Some((file_id, 0, true));
-                                crate::hdl::crypto::encode_file_chunk_wire_into(
-                                    crypto,
-                                    seq,
-                                    &preencoded_headers[header_idx],
-                                    total_size,
-                                    1, // lastChunk
-                                    index,
-                                    &[],
-                                    &mut d2d_scratch,
-                                    &mut tx_buf,
-                                );
-                            }
+                    let Some(next_frame) = wire_rx.recv().await else {
+                        break; // All files & lastChunks completely written!
+                    };
+                    match next_frame {
+                        EncodedFrame::Error(e) => return Err(e),
+                        EncodedFrame::Wire {
+                            buf,
+                            seq,
+                            chunk_meta,
+                        } => {
+                            tx_buf = Some(buf);
+                            tx_pos = 0;
+                            tx_seq = seq;
+                            tx_chunk_meta = chunk_meta;
+                            write_deadline = tokio::time::Instant::now() + CHUNK_WRITE_TIMEOUT;
                         }
-                        tx_pos = 0;
-                        write_deadline = tokio::time::Instant::now() + CHUNK_WRITE_TIMEOUT;
                     }
                 }
 
                 // 2. Drive write progress, incoming peer control frames, UI cancel, and stall timeout concurrently.
+                let slice = &tx_buf.as_ref().unwrap()[tx_pos..];
                 tokio::select! {
-                    w = wr.write(&tx_buf[tx_pos..]) => {
+                    w = wr.write(slice) => {
                         let n = w?;
                         if n == 0 {
                             return Err(anyhow!("socket write returned 0 bytes (peer disconnected)"));
@@ -2708,7 +2860,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                                         .unwrap_or(false);
                                     if !is_ack {
                                         trace!("outbound(send): received KeepAlive ping, queuing ack");
-                                        pending_keepalive_acks = pending_keepalive_acks.saturating_add(1);
+                                        pending_keepalive_acks.fetch_add(1, std::sync::atomic::Ordering::Release);
                                     }
                                 }
                                 FrameType::Disconnection => {
@@ -2811,6 +2963,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
                 }
             }
 
+            // Flush any KeepAlive acks that arrived after Stage 2 finished encoding
+            // the last file chunk.
+            let remaining_kas = pending_keepalive_acks.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if remaining_kas > 0 {
+                let mut d2d_scratch = Vec::with_capacity(128);
+                let mut ka_wire = Vec::with_capacity(256);
+                let ack_frame = location_nearby_connections::OfflineFrame {
+                    version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                    v1: Some(location_nearby_connections::V1Frame {
+                        r#type: Some(FrameType::KeepAlive.into()),
+                        keep_alive: Some(KeepAliveFrame { ack: Some(true) }),
+                        ..Default::default()
+                    }),
+                };
+                for _ in 0..remaining_kas {
+                    self.encode_offline_wire_frame_into(&ack_frame, &mut d2d_scratch, &mut ka_wire)
+                        .await?;
+                    tokio::time::timeout(CHUNK_WRITE_TIMEOUT, wr.write_all(&ka_wire))
+                        .await
+                        .map_err(|_| anyhow!("keepalive ack write stalled"))??;
+                }
+            }
+
             tokio::time::timeout(CHUNK_WRITE_TIMEOUT, wr.flush())
                 .await
                 .map_err(|_| anyhow!("socket flush stalled"))??;
@@ -2818,9 +2993,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
         }
         .await;
 
-        // Drop channels first so the disk prefetcher exits immediately if still running.
-        drop(ready_rx);
-        drop(free_tx);
+        // Drop Stage 3 receivers/senders first so Stage 2 and Stage 1 exit immediately.
+        drop(wire_rx);
+        drop(wire_free_tx);
+        let _ = crypto_handle.await;
         let _ = reader_handle.await;
 
         // Always reassemble the socket before returning.
@@ -2836,7 +3012,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             .await;
             // Only send a Disconnection frame on a clean frame boundary and with
             // a short timeout so cancelling a stalled socket never hangs.
-            if tx_pos == 0 || tx_pos >= tx_buf.len() {
+            let on_boundary = tx_buf.as_ref().is_none_or(|b| tx_pos == 0 || tx_pos >= b.len());
+            if on_boundary {
                 let _ = tokio::time::timeout(Duration::from_millis(500), self.disconnection()).await;
             }
             self.abort_transport();
