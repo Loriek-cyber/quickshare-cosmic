@@ -1755,7 +1755,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             {
                 Ok(Ok(s)) => break s,
                 _ if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 _ => {
                     warn!("BWU(send): couldn't reach {gw}:{port} on '{ssid}'; reporting UPGRADE_FAILURE");
@@ -1884,7 +1884,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
             }),
         };
         let _ = self.send_frame(disc.encode_to_vec()).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     /// Common tail of a client-role upgrade: introduce ourselves on the new TCP

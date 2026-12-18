@@ -95,6 +95,23 @@ pub fn wifi_capabilities() -> &'static WifiCapabilities {
     })
 }
 
+/// Map a Wi-Fi channel center frequency (MHz) to NetworkManager's
+/// `802-11-wireless.band` (`"bg"` or `"a"`) and channel number so `wpa_supplicant`
+/// probes the exact target channel first instead of scanning all bands.
+/// Returns `None` for 6 GHz (>= 5925 MHz, where NM's `band` enum has no 6 GHz value)
+/// or unknown/zero frequencies.
+pub(crate) fn frequency_to_nm_band_channel(frequency: i32) -> Option<(&'static str, u16)> {
+    if frequency == 2484 {
+        Some(("bg", 14))
+    } else if (2412..=2472).contains(&frequency) && (frequency - 2407) % 5 == 0 {
+        Some(("bg", ((frequency - 2407) / 5) as u16))
+    } else if (5180..=5885).contains(&frequency) && (frequency - 5000) % 5 == 0 {
+        Some(("a", ((frequency - 5000) / 5) as u16))
+    } else {
+        None
+    }
+}
+
 /// Key-management preference order for joining a phone-hosted hotspot / Wi-Fi Direct group.
 /// 6 GHz (Wi-Fi 6E, >= 5925 MHz) mandates WPA3-SAE (`sae`); 2.4/5 GHz tries WPA2 (`wpa-psk`)
 /// first and falls back to WPA3-SAE (`sae`) if the peer enforces WPA3.
@@ -249,10 +266,12 @@ pub async fn join_wifi(
     };
 
     let key_mgmts = join_key_mgmt_order(frequency);
+    let band_channel = frequency_to_nm_band_channel(frequency);
+    let channel_str = band_channel.map(|(_, ch)| ch.to_string());
     let mut last_err = None;
     'outer: for key_mgmt in key_mgmts {
         let _ = nmcli(&["connection", "delete", JOIN_CON_NAME]).await;
-        if let Err(e) = nmcli(&[
+        let mut add_args = vec![
             "connection",
             "add",
             "type",
@@ -275,9 +294,11 @@ pub async fn join_wifi(
             "no",
             "ipv6.method",
             "disabled",
-        ])
-        .await
-        {
+        ];
+        if let (Some((band, _)), Some(ch_s)) = (band_channel, channel_str.as_deref()) {
+            add_args.extend(["802-11-wireless.band", band, "802-11-wireless.channel", ch_s]);
+        }
+        if let Err(e) = nmcli(&add_args).await {
             debug!("Join: failed creating '{ssid}' profile with {key_mgmt}: {e}");
             last_err = Some(e);
             continue;
@@ -296,7 +317,7 @@ pub async fn join_wifi(
                     );
                     last_err = Some(e);
                     if attempt < 2 {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                     }
                 }
             }
@@ -307,7 +328,7 @@ pub async fn join_wifi(
         anyhow::bail!("couldn't join '{ssid}': {e}");
     }
 
-    for _ in 0..25 {
+    for _ in 0..200 {
         if let Ok(out) = nmcli(&["-g", "IP4.ADDRESS", "device", "show", &ifname]).await {
             if out
                 .split('/')
@@ -319,7 +340,7 @@ pub async fn join_wifi(
                 return Ok(guard);
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     drop(guard);
     anyhow::bail!("joined '{ssid}' but got no address")
@@ -410,7 +431,7 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
     }
 
     let mut gateway = None;
-    for _ in 0..20 {
+    for _ in 0..120 {
         if let Ok(out) = nmcli(&["-g", "IP4.ADDRESS", "device", "show", &ifname]).await {
             if let Some(ip) = out
                 .split('/')
@@ -421,7 +442,7 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
                 break;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let Some(gateway) = gateway else {
         drop(guard);
@@ -457,7 +478,10 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{join_key_mgmt_order, parse_iw_list_capabilities, parse_prior_wifi_uuid};
+    use super::{
+        frequency_to_nm_band_channel, join_key_mgmt_order, parse_iw_list_capabilities,
+        parse_prior_wifi_uuid,
+    };
 
     #[test]
     fn skips_stale_rqs_profiles_when_parsing_prior_wifi_uuid() {
@@ -498,5 +522,16 @@ mod tests {
         assert_eq!(caps.sta_channels, vec![2412, 5180, 5955, 6415]);
         assert_eq!(join_key_mgmt_order(6015), ["sae", "wpa-psk"]);
         assert_eq!(join_key_mgmt_order(5180), ["wpa-psk", "sae"]);
+    }
+
+    #[test]
+    fn maps_wifi_frequencies_to_nm_band_and_channel() {
+        assert_eq!(frequency_to_nm_band_channel(2412), Some(("bg", 1)));
+        assert_eq!(frequency_to_nm_band_channel(2437), Some(("bg", 6)));
+        assert_eq!(frequency_to_nm_band_channel(2484), Some(("bg", 14)));
+        assert_eq!(frequency_to_nm_band_channel(5180), Some(("a", 36)));
+        assert_eq!(frequency_to_nm_band_channel(5745), Some(("a", 149)));
+        assert_eq!(frequency_to_nm_band_channel(6015), None);
+        assert_eq!(frequency_to_nm_band_channel(0), None);
     }
 }
