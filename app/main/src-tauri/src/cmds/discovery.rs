@@ -4,6 +4,9 @@ use crate::AppState;
 pub async fn start_discovery(state: tauri::State<'_, AppState>) -> Result<(), String> {
     info!("start_discovery");
 
+    // Immediately replay cached LocalSend peers + fire 3-packet multicast burst + /24 fallback scan
+    crate::localsend::trigger_discovery_scan();
+
     state
         .rqs
         .lock()

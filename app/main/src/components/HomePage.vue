@@ -632,6 +632,14 @@ export default {
 			);
 
 			this.unlisten.push(
+				await listen('rs2js_share_files', async () => {
+					await this.consumePendingShareFiles();
+				})
+			);
+
+			await this.consumePendingShareFiles();
+
+			this.unlisten.push(
 				await getCurrentWindow().onDragDropEvent(async (event) => {
 					if (event.payload.type === 'over') {
 						this.isDragHovering = true;
@@ -864,6 +872,18 @@ export default {
 				}
 			} catch (e) {
 				console.warn('Preview generation failed for', path, e);
+			}
+		},
+
+		async consumePendingShareFiles() {
+			try {
+				const paths = await invoke<string[]>('take_pending_share_files');
+				if (paths && paths.length > 0) {
+					this.finishOutboundSuccess();
+					await this.setQueuedPaths(paths, false);
+				}
+			} catch (e) {
+				console.error('Error consuming pending share files', e);
 			}
 		},
 

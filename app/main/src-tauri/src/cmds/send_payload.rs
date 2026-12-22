@@ -9,6 +9,10 @@ pub async fn send_payload(
 ) -> Result<(), String> {
     info!("send_payload: {:?}", &message);
 
+    if message.id.starts_with("localsend://") {
+        return crate::localsend::send_payload(message).await;
+    }
+
     state
         .sender_file
         .send(message)

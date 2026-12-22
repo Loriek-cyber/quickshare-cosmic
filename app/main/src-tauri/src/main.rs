@@ -6,6 +6,7 @@
 #[macro_use]
 extern crate log;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rqs_lib::channel::{ChannelDirection, ChannelMessage};
@@ -41,6 +42,84 @@ pub struct AppState {
     pub sender_file: mpsc::Sender<SendInfo>,
     pub ble_receiver: broadcast::Receiver<()>,
     pub rqs: Mutex<RQS>,
+    pub pending_share_files: Mutex<Vec<String>>,
+}
+
+#[tauri::command]
+fn take_pending_share_files(state: tauri::State<'_, AppState>) -> Vec<String> {
+    match state.pending_share_files.lock() {
+        Ok(mut pending) => std::mem::take(&mut *pending),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_share_paths(args: &[String], cwd: Option<&str>) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut after_double_dash = false;
+
+    for raw in args.iter().skip(1) {
+        if !after_double_dash {
+            if raw == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if raw.starts_with('-') {
+                continue;
+            }
+        }
+
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let decoded = if let Some(uri_path) = trimmed.strip_prefix("file://") {
+            let uri_path = uri_path.strip_prefix("localhost").unwrap_or(uri_path);
+            percent_decode_uri(uri_path)
+        } else {
+            trimmed.to_string()
+        };
+
+        let candidate = PathBuf::from(&decoded);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else if let Some(base) = cwd.filter(|c| !c.is_empty()) {
+            Path::new(base).join(candidate)
+        } else if let Ok(dir) = std::env::current_dir() {
+            dir.join(candidate)
+        } else {
+            candidate
+        };
+
+        if resolved.is_file() {
+            let s = resolved.to_string_lossy().into_owned();
+            if !paths.contains(&s) {
+                paths.push(s);
+            }
+        }
+    }
+
+    paths
 }
 
 #[tokio::main]
@@ -57,8 +136,18 @@ async fn main() -> Result<(), anyhow::Error> {
             None,
         ))
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             trace!("tauri_plugin_single_instance: instance already running");
+            let share_paths = extract_share_paths(&argv, Some(&cwd));
+            if !share_paths.is_empty() {
+                info!("single_instance received share paths: {:?}", &share_paths);
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut pending) = state.pending_share_files.lock() {
+                        *pending = share_paths;
+                    }
+                }
+                let _ = app.emit("rs2js_share_files", ());
+            }
             open_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -80,6 +169,7 @@ async fn main() -> Result<(), anyhow::Error> {
             cmds::read_clipboard_for_send,
             cmds::bluetooth_status,
             cmds::get_file_preview,
+            take_pending_share_files,
         ])
         .setup(|app| {
             // Setting up logging inside file for the app
@@ -142,6 +232,12 @@ async fn main() -> Result<(), anyhow::Error> {
             let download_path = get_download_path(app.app_handle());
             let device_display_name = get_device_display_name(app.app_handle());
 
+            let initial_args: Vec<String> = std::env::args().collect();
+            let initial_share_paths = extract_share_paths(&initial_args, None);
+            if !initial_share_paths.is_empty() {
+                info!("startup received share paths: {:?}", &initial_share_paths);
+            }
+
             let app_handle = app.app_handle().clone();
             // This is not optimal, but until I find a better way to init log
             // (inside file and stdout) before starting the lib, I'll keep it as
@@ -164,6 +260,7 @@ async fn main() -> Result<(), anyhow::Error> {
                         sender_file,
                         ble_receiver,
                         rqs: Mutex::new(rqs),
+                        pending_share_files: Mutex::new(initial_share_paths),
                     });
                 });
             });
@@ -178,7 +275,13 @@ async fn main() -> Result<(), anyhow::Error> {
         .run(|app_handle, event| match event {
             tauri::RunEvent::Ready { .. } => {
                 trace!("RunEvent::Ready");
-                if get_startminimized(app_handle) {
+                let has_pending_share = app_handle
+                    .try_state::<AppState>()
+                    .and_then(|s| s.pending_share_files.lock().ok().map(|v| !v.is_empty()))
+                    .unwrap_or(false);
+                if has_pending_share {
+                    open_main_window(app_handle);
+                } else if get_startminimized(app_handle) {
                     #[cfg(not(target_os = "macos"))]
                     app_handle
                         .get_webview_window("main")
@@ -346,6 +449,7 @@ fn rs2js_endpointinfo(message: EndpointInfo, manager: &AppHandle) {
 
 fn open_main_window(app_handle: &AppHandle) {
     if let Some(webview_window) = app_handle.get_webview_window("main") {
+        let _ = webview_window.unminimize();
         let _ = webview_window.show();
         let _ = webview_window.set_focus();
         return;
@@ -379,4 +483,51 @@ fn kill_app(app_handle: &AppHandle) {
     });
 
     app_handle.exit(-1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_share_paths_handles_files_uris_flags_and_dirs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rquickshare_cli_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let file_plain = tmp.join("hello world.txt");
+        let file_dash = tmp.join("-leading-dash.txt");
+        let subdir = tmp.join("folder");
+        std::fs::write(&file_plain, b"a").unwrap();
+        std::fs::write(&file_dash, b"b").unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let encoded_uri = format!(
+            "file://{}/hello%20world.txt",
+            tmp.to_string_lossy()
+        );
+        let args = vec![
+            "/usr/local/bin/rquickshare".to_string(),
+            "--unknown-flag".to_string(),
+            encoded_uri,
+            subdir.to_string_lossy().into_owned(),
+            "--".to_string(),
+            "-leading-dash.txt".to_string(),
+            file_plain.to_string_lossy().into_owned(), // duplicate
+        ];
+
+        let result = extract_share_paths(&args, Some(&tmp.to_string_lossy()));
+        assert_eq!(
+            result,
+            vec![
+                file_plain.to_string_lossy().into_owned(),
+                file_dash.to_string_lossy().into_owned(),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

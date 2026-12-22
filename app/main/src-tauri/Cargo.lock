@@ -4303,11 +4303,14 @@ dependencies = [
  "anyhow",
  "fern",
  "humantime",
+ "if-addrs",
  "log",
+ "native-tls",
  "notify-rust",
  "rqs_lib",
  "serde",
  "serde_json",
+ "socket2 0.5.8",
  "sys_metrics 0.2.7 (registry+https://github.com/rust-lang/crates.io-index)",
  "tauri",
  "tauri-build",
@@ -4321,6 +4324,7 @@ dependencies = [
  "tauri-plugin-store",
  "time",
  "tokio",
+ "tokio-native-tls",
  "tokio-util",
 ]
 
