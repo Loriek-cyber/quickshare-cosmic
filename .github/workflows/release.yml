@@ -89,7 +89,10 @@ jobs:
             libsoup-3.0-dev \
             libjavascriptcoregtk-4.1-dev \
             libwebkit2gtk-4.1-dev \
-            patchelf
+            patchelf \
+            libfuse2 \
+            file \
+            rpm
 
       - name: Print GLIBC version
         if: runner.os == 'Linux'
@@ -102,7 +105,11 @@ jobs:
           rm -rf "${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/"
           cd "./${{ matrix.target_path }}"
           pnpm install --no-frozen-lockfile
-          pnpm build
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            pnpm tauri build --bundles deb,rpm,appimage
+          else
+            pnpm tauri build
+          fi
           cd "${{ github.workspace }}"
           ./rename_build.sh "${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/" "${{ matrix.name }}"
 
@@ -113,6 +120,17 @@ jobs:
           path: |
             ${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/*/r-quick-share-${{ matrix.name }}*
 
+  publish_release:
+    name: Publish GitHub Release
+    needs: build_release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -121,6 +139,5 @@ jobs:
           draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || contains(github.ref_name, '-') }}
           generate_release_notes: true
-          files: |
-            ${{ github.workspace }}/${{ matrix.target_path }}/src-tauri/target/release/bundle/*/r-quick-share-${{ matrix.name }}*
+          files: release-assets/**
           fail_on_unmatched_files: true
